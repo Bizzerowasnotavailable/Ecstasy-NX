@@ -3,7 +3,7 @@ name = "ecstasy"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "Builds a Nintendo Switch homebrew from a PS2 disc image you own, on your own machine"
+description = "Builds the Nintendo Switch version of GTA Tropical Edition (PS2 port) from your own disc image, by static recompilation"
 
 [dependencies]
 anyhow = "1"

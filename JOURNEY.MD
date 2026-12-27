@@ -1,6 +1,6 @@
 # Journey
 
-Progress log of the port. Newest entries at the bottom. A result is only written here once it was seen.
+Progress log of the static recompilation of GTA Tropical Edition (PS2 port), a mod of Vice City, for the Switch. Newest entries at the bottom. A result is only written here once it was seen.
 
 ## Rules of the project
 
