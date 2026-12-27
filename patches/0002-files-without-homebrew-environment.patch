@@ -1,0 +1,29 @@
+diff --git a/host/main.cpp b/host/main.cpp
+index 5e5488e..b2dde6d 100644
+--- a/host/main.cpp
++++ b/host/main.cpp
+@@ -836,10 +836,13 @@ extern "C" int __system_argc __attribute__((weak));
+ constexpr const char *kSwitchDefaults[][2] = {{"PS2_GS_HW", "1"},        {"PS2_HW_DECODE", "1"},         {"PS2_GS_HW_SLOTS", "16"},
+                                               {"PS2_GS_HW_KEEP24", "1"}, {"PS2_GS_HW_LAZY_Z", "1"},      {"PS2_GS_HW_SCISSOR_LOAD", "1"},
+                                               {"PS2_LAZY_CLUT", "1"},    {"PS2_GS_HW_ZFMT", "auto"}};
++// Where the game's files are when nothing says where the .nro is: an installed title, and emulators of the yuzu family, which start
++// an .nro without the homebrew environment (envIsNso() is true there and argv is empty).
++constexpr const char *kSwitchHome = "sdmc:/switch/ecstasy/";
+ __attribute__((constructor(101))) void switch_early_environment() {
+     for (const auto &d : kSwitchDefaults) setenv(d[0], d[1], 0);
+-    if (!&__system_argc || !&__system_argv || __system_argc < 1 || !__system_argv || !__system_argv[0]) return;
+-    std::string path = __system_argv[0];
++    std::string path = kSwitchHome;
++    if (&__system_argc && &__system_argv && __system_argc >= 1 && __system_argv && __system_argv[0]) path = __system_argv[0];
+     const std::size_t slash = path.find_last_of('/');
+     path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "launch.txt";
+     std::FILE *f = std::fopen(path.c_str(), "rb");
+@@ -972,7 +975,7 @@ int main(int argc, char **argv) {
+ #ifdef __SWITCH__
+     // Started as an application of its own (the four-core package): no .nro folder and no RomFS, so everything is in one SD folder.
+     if (envIsNso()) {
+-        chdir("sdmc:/switch/ps22switch/fourcore/");
++        chdir(kSwitchHome);
+     } else {
+         romfsInit();
+         std::atexit([] { romfsExit(); });

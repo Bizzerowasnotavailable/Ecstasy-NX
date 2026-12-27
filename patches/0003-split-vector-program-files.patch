@@ -1,0 +1,48 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index ae549ad..a304086 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1396,6 +1396,14 @@ if(PS2_GENERATED)
+     if(PS2_VU_EXACT_UNITS)
+         set_source_files_properties(${PS2_VU_EXACT_UNITS} PROPERTIES COMPILE_DEFINITIONS "PS2_VU4_EXACT=1")
+     endif()
++    if(NINTENDO_SWITCH)
++        # devkitPro's Release flags hold -g, a third of the time GCC takes for a vector program. The machine code is the same without it
++        # and the function names a crash report needs are in the symbol table.
++        file(GLOB PS2_VU_UNITS CONFIGURE_DEPENDS "${PS2_GENERATED}/vu1*_*.cpp")
++        if(PS2_VU_UNITS)
++            set_property(SOURCE ${PS2_VU_UNITS} APPEND PROPERTY COMPILE_OPTIONS -g0)
++        endif()
++    endif()
+     # a unit that crashed the compiler is built with lower optimisation (scripts/build_units.sh); no list, no change
+     include("${CMAKE_SOURCE_DIR}/cmake/lowopt.cmake")
+     ps2_lowopt_apply(ps2game)
+diff --git a/recomp/vurecomp_gen.cpp b/recomp/vurecomp_gen.cpp
+index 8d12f4b..5a84ae0 100644
+--- a/recomp/vurecomp_gen.cpp
++++ b/recomp/vurecomp_gen.cpp
+@@ -1868,6 +1868,12 @@ Result generate_files(std::vector<Input> inputs, const fs::path &out_dir, std::u
+         if (before != text || !fs::exists(path)) std::ofstream(path, std::ios::binary) << text;
+     };
+     std::map<std::string, std::string> files;
++    // A group is a number of recordings, and each brings all of its jump targets: 15 recordings can be 66 programs of 100 KB in one file,
++    // which one compiler then works on alone for many minutes. A tool run starts another file every kMaxPrograms programs of a group.
++    // Programs are in the order of recording, so a later recording still changes the last files only.
++    constexpr std::size_t kMaxPrograms = 2;
++    std::map<std::string, std::size_t> in_group;
++    const auto part = [&](const std::string &group) { return std::format("{}_{:02}.cpp", group, in_group[group]++ / kMaxPrograms); };
+     if (exact_keys) {
+         // Per-program tiers: exact-key programs chunk into vu1x_*.cpp (compiled with -DPS2_VU4_EXACT=1); RN
+         // programs keep their recorded-order grouping untouched (root/per_file, assigned above), so with no
+@@ -1881,9 +1887,9 @@ Result generate_files(std::vector<Input> inputs, const fs::path &out_dir, std::u
+             if (p.exact) {
+                 const auto [at, fresh] = exact_root_file.emplace(p.root, exact_roots);
+                 if (fresh) ++exact_roots;
+-                fname = std::format("vu1x_{:03}.cpp", at->second / per_file);
++                fname = part(std::format("vu1x_{:03}", at->second / per_file));
+             } else {
+-                fname = std::format("vu1_{:03}.cpp", p.group);
++                fname = part(std::format("vu1_{:03}", p.group));
+             }
+             files[fname] += bodies[i];
+         }

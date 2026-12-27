@@ -1,0 +1,14 @@
+# Code the build has no translation for runs in the interpreter instead of stopping the game
+PS2_EE_INTERP=1
+# Clocks while the game runs, in MHz (0 keeps the system's)
+PS2_CPU_MHZ=1785
+PS2_GPU_MHZ=921.6
+PS2_MEM_MHZ=1600
+# One line a second in ps2run.log: frames per second and where the drawing thread's time goes
+PS2_PRESENT_LOG=1
+# The picture is enlarged to the screen as it is, every PS2 pixel a square. The other looks (1 to 5) smooth and sharpen it with a program
+# seventeen times the size, which costs a console most of a frame and keeps Eden busy for minutes before the second picture
+PS2_LOOK=0
+# What a call to the game's sound driver costs the sound processor besides the driver's own work, in microseconds. The intro film asks the
+# driver in a loop where the sound is; answered at once, it did so 666 times a frame, more often than a console can answer
+PS2_IOP_RPC_USEC=50

@@ -1,0 +1,31 @@
+# Game files and anything derived from them stay on the user's machine. Never commit these.
+*.iso
+*.ISO
+*.bin
+*.BIN
+*.chd
+*.cue
+*.img
+*.IMG
+*.elf
+*.ELF
+*.irx
+*.IRX
+*.nro
+*.nso
+*.ps2
+SLUS_*
+SLES_*
+SLPM_*
+/work/
+/game/
+/generated/
+/out/
+
+# Fetched tools and build output
+/vendor/
+/toolchain/
+target/
+
+# Local app state
+/.freebuff/

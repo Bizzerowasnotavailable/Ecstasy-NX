@@ -1,0 +1,231 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f5328a7..2c38186 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1439,7 +1439,7 @@ if(PS2_GENERATED)
+     add_executable(ps2run host/main.cpp host/switch_file.cpp)  # and host/crash.cpp (below): the lines a crash writes to the log; switch_file.cpp: switches.txt
+     if(NINTENDO_SWITCH)
+         # the console has no POSIX signals or ucontext: switch_crash.cpp reports a CPU fault instead, and stands in for crash::install
+-        target_sources(ps2run PRIVATE host/switch_alloc.cpp host/switch_clock.cpp host/switch_crash.cpp)
++        target_sources(ps2run PRIVATE host/switch_alloc.cpp host/switch_audio.cpp host/switch_clock.cpp host/switch_crash.cpp)
+     else()
+         target_sources(ps2run PRIVATE host/crash.cpp)
+     endif()
+diff --git a/host/switch_audio.cpp b/host/switch_audio.cpp
+new file mode 100644
+index 0000000..4cf24b8
+--- /dev/null
++++ b/host/switch_audio.cpp
+@@ -0,0 +1,106 @@
++// Sound output for the console on audout.
++//
++// SDL 2.28.5's driver hands its second buffer to the audio renderer and then waits until that buffer's state is exactly "playing". libnx
++// marks a buffer that has already run out "done" without ever showing "playing" (_audrvVoiceUpdate), so when the thread is held up for the
++// length of the two buffers once, the wait never ends and there is no more sound until the program ends. That is what the code of the two
++// allows; what was seen is that SDL took 0.45 s of sound in Eden and then none, and that this output plays on. Here nothing depends on
++// seeing a state at the right moment: the thread waits for a buffer to come back, at most kWaitNs, and then takes every one that did.
++#include "switch_audio.hpp"
++
++#include <switch.h>
++
++#include <atomic>
++#include <cstdio>
++#include <cstring>
++
++namespace ps2host {
++namespace {
++
++constexpr std::size_t kBytes = 0x1000;     // 1024 frames, 21 ms; audout wants buffers in whole pages
++constexpr int kBuffers = 3;                // one that plays and two behind it: the thread may be late by 42 ms
++constexpr std::uint64_t kWaitNs = 50'000'000;
++
++alignas(0x1000) unsigned char g_samples[kBuffers][kBytes];
++AudioOutBuffer g_buffers[kBuffers];
++Thread g_thread;
++std::atomic<bool> g_run{false};
++SwitchSoundFill g_fill = nullptr;
++bool g_open = false, g_started = false;
++
++bool give(AudioOutBuffer *buffer) {
++    g_fill(nullptr, static_cast<unsigned char *>(buffer->buffer), static_cast<int>(kBytes));
++    armDCacheFlush(buffer->buffer, kBytes);
++    return R_SUCCEEDED(audoutAppendAudioOutBuffer(buffer));
++}
++
++void sound_thread(void *) {
++    bool out[kBuffers] = {};  // the ones audout has
++    bool told = false;
++    while (g_run.load(std::memory_order_acquire)) {
++        for (int i = 0; i < kBuffers; ++i) {
++            if (out[i]) continue;
++            out[i] = give(&g_buffers[i]);
++            if (!out[i] && !told) {
++                told = true;
++                std::fprintf(stderr, "[audio] audout does not take a buffer; trying again\n");
++            }
++        }
++        AudioOutBuffer *back = nullptr;
++        u32 count = 0;
++        // a timeout is no reason to believe that none came back: the list is asked either way, until it is empty
++        if (R_FAILED(audoutWaitPlayFinish(&back, &count, kWaitNs))) count = 0;
++        if (!count && R_FAILED(audoutGetReleasedAudioOutBuffer(&back, &count))) count = 0;
++        while (count && back) {
++            for (int i = 0; i < kBuffers; ++i)
++                if (back == &g_buffers[i]) out[i] = false;
++            back = nullptr;
++            if (R_FAILED(audoutGetReleasedAudioOutBuffer(&back, &count))) break;
++        }
++    }
++}
++
++}  // namespace
++
++bool switch_sound_open(SwitchSoundFill fill) {
++    if (g_open) return true;
++    if (const Result r = audoutInitialize(); R_FAILED(r)) {
++        std::fprintf(stderr, "[audio] audout does not open: 0x%x\n", r);
++        return false;
++    }
++    if (const Result r = audoutStartAudioOut(); R_FAILED(r)) {
++        std::fprintf(stderr, "[audio] audout does not start: 0x%x\n", r);
++        audoutExit();
++        return false;
++    }
++    g_fill = fill;
++    std::memset(g_samples, 0, sizeof g_samples);
++    for (int i = 0; i < kBuffers; ++i) g_buffers[i] = {nullptr, g_samples[i], kBytes, kBytes, 0};
++    g_open = true;
++    std::fprintf(stderr, "[audio] audout: %u Hz, %u channels, %d buffers of %zu bytes\n", audoutGetSampleRate(), audoutGetChannelCount(), kBuffers, kBytes);
++    return true;
++}
++
++void switch_sound_start() {
++    if (!g_open || g_started) return;
++    g_run.store(true, std::memory_order_release);
++    // above the program's other threads (0x2C): it works for a moment every 21 ms and must not wait for a frame to be drawn
++    Result r = threadCreate(&g_thread, sound_thread, nullptr, nullptr, 0x10000, 0x20, -2);
++    if (R_SUCCEEDED(r) && R_FAILED(r = threadStart(&g_thread))) threadClose(&g_thread);
++    g_started = R_SUCCEEDED(r);
++    if (!g_started) std::fprintf(stderr, "[audio] the sound thread does not start: 0x%x\n", r);
++}
++
++void switch_sound_close() {
++    if (!g_open) return;
++    if (g_started) {
++        g_run.store(false, std::memory_order_release);
++        threadWaitForExit(&g_thread);
++        threadClose(&g_thread);
++        g_started = false;
++    }
++    audoutStopAudioOut();
++    audoutExit();
++    g_open = false;
++}
++
++}  // namespace ps2host
+diff --git a/host/switch_audio.hpp b/host/switch_audio.hpp
+new file mode 100644
+index 0000000..16dc919
+--- /dev/null
++++ b/host/switch_audio.hpp
+@@ -0,0 +1,13 @@
++// The sound device on the console: audout directly instead of SDL's driver (switch_audio.cpp says why).
++#pragma once
++
++namespace ps2host {
++
++// Called on the sound thread for every block of 48000 Hz 16-bit stereo sound; the same shape as SDL's callback.
++using SwitchSoundFill = void (*)(void *, unsigned char *stream, int bytes);
++
++bool switch_sound_open(SwitchSoundFill fill);  // false: audout does not open (the reason is in the log)
++void switch_sound_start();                     // the thread starts and the first blocks are asked for
++void switch_sound_close();                     // the thread has ended after this
++
++}  // namespace ps2host
+diff --git a/host/window.cpp b/host/window.cpp
+index bacdc45..d552442 100644
+--- a/host/window.cpp
++++ b/host/window.cpp
+@@ -2,6 +2,9 @@
+ #include "window.hpp"
+ #include "thread.hpp"
+ #include "switch_clock.hpp"
++#ifdef __SWITCH__
++#include "switch_audio.hpp"
++#endif
+ #include "big_stack_thread.hpp"
+ #include "stick_map.hpp"
+ 
+@@ -1503,6 +1506,11 @@ void list_sound_devices() {
+ }
+ 
+ bool open_sound_device(const char *name) {
++#ifdef __SWITCH__
++    (void)name;  // the console has one output, and SDL's driver for it can stop for good (switch_audio.cpp)
++    g_audio = ps2host::switch_sound_open(audio_callback) ? 1 : 0;
++    return g_audio != 0;
++#else
+     SDL_AudioSpec want{}, have{};
+     want.freq = 48000;
+     want.format = AUDIO_S16SYS;
+@@ -1512,13 +1520,32 @@ bool open_sound_device(const char *name) {
+     const SDL_AudioDeviceID id = SDL_OpenAudioDevice(name, 0, &want, &have, 0);  // SDL converts to whatever the device itself runs at
+     g_audio = id;
+     return id != 0;
++#endif
++}
++
++void start_sound_device() {
++#ifdef __SWITCH__
++    ps2host::switch_sound_start();
++#else
++    SDL_PauseAudioDevice(g_audio, 0);
++#endif
++}
++
++// Its thread has ended after this.
++void close_sound_device(SDL_AudioDeviceID id) {
++#ifdef __SWITCH__
++    (void)id;
++    ps2host::switch_sound_close();
++#else
++    SDL_CloseAudioDevice(id);
++#endif
+ }
+ 
+ // Opens the device keys.ini asks for, or the system's default when that one is not there or does not open (keys.ini keeps the name, so it is
+ // taken again when it comes back). The device that plays now is closed first.
+ void choose_sound_device(bool wanted_is_gone = false) {
+     if (const SDL_AudioDeviceID old = g_audio.exchange(0)) {
+-        SDL_CloseAudioDevice(old);  // its thread has ended after this: the pipe has one reader at any time
++        close_sound_device(old);    // its thread has ended after this: the pipe has one reader at any time
+         g_pipe->flush();            // what waited is old by the time the next one starts
+     }
+     list_sound_devices();
+@@ -1554,7 +1581,7 @@ void choose_sound_device(bool wanted_is_gone = false) {
+ void switch_sound_device(bool wanted_is_gone = false) {
+     choose_sound_device(wanted_is_gone);
+     if (!g_audio) return;
+-    SDL_PauseAudioDevice(g_audio, 0);
++    start_sound_device();
+     std::fprintf(stderr, "[audio] the sound now plays on %s\n", g_sound_open.empty() ? "the system's default device" : g_sound_open.c_str());
+ }
+ 
+@@ -2602,7 +2629,7 @@ void note_audio() {
+ void finish_audio() {
+     ps2host::mic_stop();
+     if (g_sound_played && g_pipe) {
+-        if (const SDL_AudioDeviceID id = g_audio.exchange(0)) SDL_CloseAudioDevice(id);  // the device thread stops here
++        if (const SDL_AudioDeviceID id = g_audio.exchange(0)) close_sound_device(id);  // the device thread stops here
+         write_audio_dumps();
+         const ps2sound::PipeStats s = g_pipe->stats();
+         const double wall = s.first >= 0.0 ? s.last - s.first : 0.0;
+@@ -2770,7 +2797,7 @@ bool open_window(bool fullscreen) {
+         }
+         std::fprintf(stderr, "[audio] %s\n", config.stretch ? "when the game runs slower than real time its sound is played slower, with the same pitch (PS2_AUDIO_STRETCH=0 switches that off)"
+                                                           : "stretching is off: the sound is played as it comes, with silence where the game was too slow");
+-        SDL_PauseAudioDevice(g_audio, 0);
++        start_sound_device();
+     }
+     // Also without a device: one can come later (plugged in, chosen in the menu). Until then the pipe drops what it cannot hold.
+     if (g_audio || ps2::os::env("PS2_DUMP_AUDIO").empty()) ps2::set_audio_sink(queue_audio);
