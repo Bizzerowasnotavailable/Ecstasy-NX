@@ -383,3 +383,11 @@ drawn, at 97 to 101 %. Downloading took three tries:
   is as old as its system, so this is the better way there too.
 - Then everything timed out at once. Eden reads the 20 seconds of `SO_RCVTIMEO` as 20 milliseconds. The port waits with `poll` instead.
 - The third time it loaded the list and three mods. All six files are the same as in the repository, byte for byte, and the game started with them.
+
+**30 pictures, 60 refreshes.** The speed display says 30 fps where Eden says 60. Both are right: Eden counts what is shown, and the game makes a new
+picture for every second refresh. That is a limit of its own. The main loop (0x272200) waits until a counter of refreshes (0x4B0B04) reaches 2.
+
+- The mod `sixty-fps` adds one to that counter for every picture. On the PC the clock and the drive are the same after 1,000 refreshes, with twice
+  the pictures. In Eden, at 99 to 101 % speed: 59 to 60 fps in a light scene, 35 to 37 in a demanding one. More is not in this computer.
+- A faster PS2 processor (`PS2_EE_SPEED`, 200 or 300 %) makes the 30 pictures come evenly, where 1 to 3 refreshes lie between them now. It did not
+  become the default: at 300 % the intro film falls from 60 to between 36 and 50.

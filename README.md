@@ -40,7 +40,7 @@ seen, not when the code is written.
 - [x] Real wide screen, upscaling (2x, 3x), anti-aliasing, each switched while the game runs
 - [x] Settings are kept, also what is changed in the game's own menu
 - [x] The mod's own saves can be loaded (on the PC)
-- [ ] The same in Eden: needs the next `.nro`
+- [ ] The same in Eden: built in, not tried yet
 - [ ] The first 8 seconds of the intro film at full speed (48 to 50 of 60 now)
 
 **3. Mods** 🔧 in work
@@ -49,6 +49,7 @@ seen, not when the code is written.
 - [x] Changed data: handling, texts, whole files, single models in the archives (on the PC)
 - [x] `ecstasy mod check` and `ecstasy mod test`
 - [x] Downloading them from GitHub in the launcher, tried in Eden
+- [x] 60 fps instead of the game's own 30, as a mod: 35 to 60 in Eden, depending on the scene
 - [ ] A mod made from start to end by an AI agent that has only the guide
 
 **4. Proven**
