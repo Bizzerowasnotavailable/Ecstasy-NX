@@ -100,8 +100,9 @@ void Launcher::draw(Canvas &canvas) const {
         return;
     }
     book_.draw(canvas, 68, 138, 1144, 494);
-    draw_hints(canvas, 64, 690, {{"A", "choose"}, {"<>", "change"}, {"L", ""}, {"R", "page"}, {"+", "start the game"}});
-    canvas.text(1216 - text_width(Size::small, news_), 690, Size::small, colors::accent, news_);
+    const int wide = text_width(Size::small, news_);
+    if (wide < 480) draw_hints(canvas, 64, 690, {{"A", "choose"}, {"<>", "change"}, {"L", ""}, {"R", "page"}, {"+", "start the game"}});  // else there is no room beside it
+    canvas.text(1216 - wide, 690, Size::small, colors::accent, news_);
 }
 
 #ifdef __SWITCH__

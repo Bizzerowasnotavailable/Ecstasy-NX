@@ -6,6 +6,11 @@ set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/ui.cpp" PROPERTIES OBJECT
 target_include_directories(ps2run PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../toolchain/lua/lua-5.4.8/src")  # `ecstasy setup` fetches it
 set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/lua.cpp" PROPERTIES COMPILE_OPTIONS "-w")
 if(NINTENDO_SWITCH)
-    find_library(PORT_CURL curl REQUIRED)  # devkitPro's switch-curl
-    target_link_libraries(ps2run PRIVATE "${PORT_CURL}" z)
+    foreach(name mbedtls mbedx509 mbedcrypto)  # devkitPro's switch-mbedtls
+        find_library(PORT_${name} ${name} REQUIRED)
+        target_link_libraries(ps2run PRIVATE "${PORT_${name}}")
+    endforeach()
+    find_path(PORT_MBEDTLS_INCLUDE mbedtls/ssl.h REQUIRED)
+    target_include_directories(ps2run SYSTEM PRIVATE "${PORT_MBEDTLS_INCLUDE}")
+    set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/download.cpp" PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/roots.pem")
 endif()

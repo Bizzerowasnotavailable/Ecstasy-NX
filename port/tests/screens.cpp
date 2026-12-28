@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cstdio>
 #include <map>
+#include <stdexcept>
 #include <string>
 
 #include "download.hpp"
@@ -52,6 +53,16 @@ int main(int argc, char **argv) {
     // names that lead out of the folder, a broken line: the whole mod is left out
     for (const char *const bad : {"[../x]\nfile = a 1 main.lua", "[x]\nfile = a 1 ../settings.ini", "[x]\nfile = a 1 /a", "[x]\nfile = a 1 sdmc:/a", "[x]\nfile = a 99999999999 a", "[x]\nfile = a"})
         assert(read_index(bad).empty());
+    assert(body_of("HTTP/1.1 200 OK\r\nServer: x\r\nContent-Length: 6\r\n\r\na\r\n\r\nb") == "a\r\n\r\nb");
+    for (const char *const bad : {"", "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nhi", "HTTP/1.1 200 OK\r\n\r\nhi"}) {
+        bool refused = false;
+        try {
+            body_of(bad);
+        } catch (const std::runtime_error &) {
+            refused = true;
+        }
+        assert(refused);
+    }
     Launcher launcher;
     Canvas canvas(1280, 720);
     launcher.press(0);

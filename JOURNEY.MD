@@ -339,8 +339,8 @@ night, 15 vehicles, 9 interiors; and six runs of 250 s from a cold start or a sa
 ### 2026-12-28: mods
 
 The launcher listed mods but could not load them. Now a mod is a folder with a `mod.ini` and any of three things: `files/` (whole files in place
-of the disc's), `data.lua` (changes files and texts before the game starts) and `main.lua` (runs with the game). **All of this was seen on the
-PC only. No `.nro` with it was built yet.**
+of the disc's), `data.lua` (changes files and texts before the game starts) and `main.lua` (runs with the game). **The PC came first; the Switch is at the end of
+this entry.**
 
 **The game runs the commands itself.** Lua does not imitate the game. Each time the game runs its scripts, the host puts a script thread of its own
 at the head of the list. Whenever that thread is about to take a command, Lua goes on until it wants one, and that command is written where the
@@ -360,7 +360,7 @@ Seen: a Cheetah with the model and textures of the Infernus, under the name "Not
 
 **For people and their AI agents**, the tool got `ecstasy mod`: `check` reads the scripts without the game (syntax, names nobody defines, commands the
 game does not have, wrong number of values), `test` plays a new game with the mod in 40 s and leaves its messages, errors and pictures. The mods
-have a repository of their own, and the launcher a page that is to download them, each file checked against the SHA-256 of a list.
+have a repository of their own, and the launcher a page that downloads them, each file checked against the SHA-256 of a list.
 
 **Learned while trying it:**
 
@@ -373,3 +373,13 @@ have a repository of their own, and the launcher a page that is to download them
 counting lines (0x2CE3C0): a word wider than the line begins a new line, where it is still too wide, and so on for ever. The width is
 whatever was used last. The game's own texts set it; a text drawn by a script leaves it at 182, and "Infernus" in the large letters is wider.
 `draw_text` sets 640 now, and the same drive goes on, with 45 to 152 km/h on the screen.
+
+**On the Switch, in Eden.** The first `.nro` with mods ran at once: the bodyguard comes, the car stands there and can be entered, speed and place are
+drawn, at 97 to 101 %. Downloading took three tries:
+
+- With curl and the console's own encryption, every connection ended with "SSL connect error". Eden's source shows why: its ssl service hands the
+  socket on in `SetSocketDescriptor`, keeps nothing, and refuses the next call because it has no socket (db6678994b). No program can connect
+  that way. So the port brings its own encryption now, mbedTLS, and twelve authorities out of Mozilla's list (`port/roots.pem`). The console's list
+  is as old as its system, so this is the better way there too.
+- Then everything timed out at once. Eden reads the 20 seconds of `SO_RCVTIMEO` as 20 milliseconds. The port waits with `poll` instead.
+- The third time it loaded the list and three mods. All six files are the same as in the repository, byte for byte, and the game started with them.

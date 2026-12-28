@@ -7,6 +7,8 @@
 #define lvm_c
 #include "lprefix.h"
 
+#include <climits>  // devkitA64's limits.h leaves out LLONG_MAX in C++
+
 #include "luaconf.h"
 #undef LUAI_FUNC
 #undef LUAI_DDEC

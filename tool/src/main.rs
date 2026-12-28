@@ -175,11 +175,11 @@ fn devkitpro() -> Result<PathBuf> {
     // msys2 shells hold /opt/devkitpro, which means nothing to a Windows program: the usual folder is tried too
     let candidates = env::var_os("DEVKITPRO").map(PathBuf::from).into_iter().chain(["C:/devkitPro", "/opt/devkitpro"].map(PathBuf::from));
     for dir in candidates {
-        if ["cmake/Switch.cmake", "libnx/lib/libdeko3d.a", "portlibs/switch/lib/libcurl.a"].iter().all(|f| dir.join(f).is_file()) {
+        if ["cmake/Switch.cmake", "libnx/lib/libdeko3d.a", "portlibs/switch/lib/libmbedtls.a"].iter().all(|f| dir.join(f).is_file()) {
             return Ok(dir);
         }
     }
-    bail!("devkitPro with libnx, deko3d and curl not found: install the switch-dev group, switch-sdl2 and switch-curl (https://devkitpro.org), then set DEVKITPRO")
+    bail!("devkitPro with libnx, deko3d and mbedtls not found: install the switch-dev group, switch-sdl2 and switch-mbedtls (https://devkitpro.org), then set DEVKITPRO")
 }
 
 /// The clang that builds the PC side: the fetched one on Windows, the system's elsewhere.

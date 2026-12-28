@@ -45,11 +45,10 @@ seen, not when the code is written.
 
 **3. Mods** 🔧 in work
 
-- [x] Lua scripts that run the game's own commands (on the PC)
+- [x] Lua scripts that run the game's own commands, at full speed in Eden
 - [x] Changed data: handling, texts, whole files, single models in the archives (on the PC)
 - [x] `ecstasy mod check` and `ecstasy mod test`
-- [ ] The first Switch build with mods, tried in Eden
-- [ ] Downloading mods in the launcher: written, not tried yet
+- [x] Downloading them from GitHub in the launcher, tried in Eden
 - [ ] A mod made from start to end by an AI agent that has only the guide
 
 **4. Proven**
@@ -83,7 +82,7 @@ ecstasy mod commands              all commands with their values
 You need about 10 GB of free space and
 
 - Windows, Linux or macOS with [Rust](https://rustup.rs), git, CMake 3.20 or newer, ninja and curl
-- [devkitPro](https://devkitpro.org/wiki/Getting_Started) with `switch-dev`, `switch-sdl2` and `switch-curl`; set `DEVKITPRO` to its folder
+- [devkitPro](https://devkitpro.org/wiki/Getting_Started) with `switch-dev`, `switch-sdl2` and `switch-mbedtls`; set `DEVKITPRO` to its folder
 - Linux and macOS: clang 17 or newer and the SDL2 development package. Windows gets both downloaded, with their checksums verified.
 - your own disc image of [the mod](https://libertycity.net/files/gta-vice-city/207326-gta-tropical-edition-ps2-port.html)
 

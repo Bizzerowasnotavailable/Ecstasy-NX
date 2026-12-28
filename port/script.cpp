@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <climits>  // before Lua: devkitA64's limits.h leaves out LLONG_MAX in C++
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>

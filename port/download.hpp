@@ -22,5 +22,6 @@ std::vector<Offer> offered_mods();
 void install_mod(const Offer &offer);  // into mods/, in place of the one that is there
 
 std::vector<Offer> read_index(const std::string &text);
+std::string body_of(const std::string &answer);  // what comes with an answer of the net; throws if it is an error or not whole
 
 }  // namespace port
