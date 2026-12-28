@@ -22,7 +22,9 @@ The recompiler and the console runtime come from [ps22switch](https://github.com
 with the changes in [`patches/`](patches). It also stands in for the rest of the console: the sound processor, the graphics chip, the disc.
 Everything around it is one Rust program, [`tool/`](tool).
 
-Progress and open problems: [JOURNEY.MD](JOURNEY.MD).
+**State:** in the Eden emulator on a PC with an i7-7700, gameplay runs at 55 to 60 of 60 frames a second nearly everywhere, with sound; the first
+seconds of the intro film and a few views in the city are slower. It has not been tried on a console yet. Progress and open problems:
+[JOURNEY.MD](JOURNEY.MD).
 
 ## What you need
 

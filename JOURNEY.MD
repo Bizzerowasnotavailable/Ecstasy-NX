@@ -43,16 +43,17 @@ Progress log of the static recompilation of GTA Tropical Edition (PS2 port), a m
 ## Open
 
 - [ ] The person who reported 15 frames a second has not tried the current `.nro` yet. In the separate copy of Eden it gets from a cold start
-  to gameplay with buttons pressed by a script.
-- [ ] Gameplay runs at 31 to 46 of 60 frames a second in Eden on an i7-7700.
-- [ ] Sound was measured, not listened to. It is silent for about 30 s of the loading screens; not compared with the PC build.
+  through the first mission and into the city with buttons pressed by a script.
+- [ ] Not everything is at 60 yet in Eden on an i7-7700: the first seconds of the intro film run at 38 to 50, a view along a whole street at 45 to
+  60. The thread that runs the game is the limit there, the vector unit's is close behind.
+- [ ] Sound was measured, not listened to. It is silent for about 40 s between the skipped film and the first cutscene, mostly loading
+  screens; not compared with the PC build.
 - [ ] `PS2_IOP_RPC_USEC=50` is an estimate. It changes neither picture nor sound of the film; gameplay was not compared with and without it.
 - [ ] The first word of the mission text "Kill convoy guards!" is drawn almost black, on the PC build too. Unknown whether that is a fault.
-- [ ] Gameplay was reached on the PC with a hand-made button route from a saved state. `ecstasy explore` now presses a button every second
-  to get there by itself, but has not been run that way. Code and vector programs of later missions are not recorded.
-- [ ] `ecstasy nro --record` has not been run: the recording `.nro` came from a script with the same options.
+- [ ] Missions after the first one have not been played. Code or vector programs that only they use would run in the interpreter, slowly.
 - [ ] During one transition the letterbox bars show leftovers of the loading screen. Unknown whether the original does that too.
-- [ ] Nothing was started on a console. Linux and macOS are untested, and the CI has never run.
+- [ ] Nothing was started on a console. The CI builds and tests the tool on Windows, Linux and macOS, but a whole build of the game was only made
+  on Windows.
 
 ### 2026-12-27: the Switch build that seemed to hang
 
@@ -171,3 +172,63 @@ first mission with HUD, radar and sound, at 31 to 46 frames a second. No missing
 
 The changes to ps22switch are now `patches/0005` (speed, profile) and `patches/0006` (sound). All six on a clean copy give the tree this was
 built from.
+
+### 2026-12-28: full speed in gameplay
+
+Three threads share the work: one runs the game, one the vector unit, one draws. In gameplay the first was too slow for 60 frames a second, and
+once it was faster, the third. All speeds are from the separate copy of Eden on the i7-7700, two runs each in turns, profiler off, with the
+graphics settings of the Eden that is used for playing.
+
+| Scene | Yesterday, plain | Yesterday, guided | Now, guided |
+|---|---|---|---|
+| Intro film | 40.7, 43.4 | 45.9, 45.8 | 56.0, 52.8 |
+| 3D opening | 59.8, 59.7 | 59.8, 59.8 | 59.7, 59.6 |
+| Gameplay, no buttons | 35.2, 34.9 | 37.0, 37.0 | 58.7, 59.0 |
+| Gameplay, buttons the recording did not have | 38.1, 38.1 | 40.4, 40.4 | 58.8, 58.6 |
+| City by day, buttons | 54.3, 54.0 | 56.2, 56.0 | 59.5, 59.3 |
+
+**The thread that runs the game** (`patches/0007`, `0008`, `0010`)
+
+- **Memory:** every load and store of the translated code asked whether its address is ordinary memory. In Eden every question ends a translated
+  block: 25 cycles of the PC's processor for a load with it, 5 to 6 without (a small test program). The translation now asks once per register
+  and keeps the pointer until the register changes. If the answer is no, the interpreter goes on from that instruction, so the result is the
+  same. `ecstasy explore` collects the places where that happens (455, hardware registers and uncached memory); those keep the question.
+- **Float arithmetic:** the same rules without a branch per rule. Compared with the rules as written down: 3.5 million combinations of extreme
+  values and 2.4 billion random rounds of 8 operations, no difference in results or flags.
+- **VU0 programs:** one branch per instruction, and the processor turns tiny numbers into zero itself, which it was already set to do. The two
+  collision programs had taken 20 % of this thread.
+- **Waiting:** loops that wait for an answer of the sound processor by calling a small function are skipped up to the next event, like those
+  without a call (4 % of the thread). The film's threads that only hand over to each other are recognised without following them again each
+  time: 52 to 56 frames a second.
+- Display lists, DMA and memory copies got shorter ways for the usual case.
+
+**The thread that draws** (`patches/0009`)
+
+- The game moves about 270 textures through the last 1.3 MB of graphics memory for every picture. One picture of gameplay needed 459 commands to
+  the graphics chip for uploads, 239 for palettes and 106 for decoding textures. Now it is 38, 32 and 5 (counted on the PC, the same 100
+  pictures). The thread went from 21 to 9.5 ms a frame in the slowest scene.
+- **Uploads and palettes** were kept apart whenever they shared a page of 8 KB, and a small texture's palette lies in the texture's own page. Now
+  the blocks of 256 bytes count.
+- **Decoded textures** were known by their place in graphics memory, and the game puts a texture somewhere else every time. Now they are known
+  by their contents.
+- **A fault of ps22switch** came to light with that: a palette was still taken from an older copy after its memory had been overwritten, if other
+  palettes had been loaded in between. In this game the page rule had hidden it.
+- **Triangles:** two of three draw nothing. Whole-number arithmetic sorts them out before anything is written.
+- The thread still waits for the graphics chip, because one package at a time is on its way. That fell from 4 to 1 ms a package and limits
+  nothing any more, so ps22switch's deko3d renderer itself was left alone.
+
+**Is it still the same game?** The whole machine state, graphics memory included, was saved after the same frames by yesterday's plain build and by
+the new one.
+
+- In Eden 0 bytes differ in gameplay with buttons (600 frames), the opening and cutscene (1,900) and the city by day (600). In the film (500)
+  7 bytes differ: the places of the sound processor's threads in their queue, all lower by one. They are only compared with each other.
+- On the PC 0 bytes differ in gameplay (600), opening (500) and film (750).
+- Such a comparison needs Eden's accurate setting for the graphics chip. With the fast one, two runs of the same `.nro` already differ.
+
+**Cold start in Eden** with the packaged files and buttons pressed by a script, 5 minutes: film, cutscene, the first mission passed, "Busted!", the
+second character by day, on foot and in a stolen police car. The film's first seconds ran at 38 to 50 frames a second. From the first mission on,
+92 % of the seconds were at 55 or more; the last half minute, a view along a whole street, at 45 to 60. Sound in the film and from the first
+cutscene to the end; the 40 s between them, mostly loading screens, are silent. The pictures were looked at, nothing is missing.
+
+**On the PC** `ecstasy explore` now gets from a cold start into the first mission by itself, and one of its two routes passes it. Two runs of 14,400
+frames with random buttons after that met no missing code, no new vector program and no new place that reaches a device.
