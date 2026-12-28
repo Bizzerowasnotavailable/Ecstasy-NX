@@ -42,9 +42,12 @@ Progress log of the static recompilation of GTA Tropical Edition (PS2 port), a m
 
 ## Open
 
+- [ ] Build the `.nro` with the newly recorded profile, test it in Eden (last entry, "Written, not run yet"), and measure its speed on a quiet PC.
+- [ ] Loading one of the game's own save games with a `settings.ini` was never tried.
+- [ ] Mods are listed in the launcher and the choice is remembered, but nothing loads them.
 - [ ] The person who reported 15 frames a second has not tried the current `.nro` yet. In the separate copy of Eden it gets from a cold start
   through the first mission and into the city with buttons pressed by a script.
-- [ ] Not everything is at 60 yet in Eden on an i7-7700: the first seconds of the intro film run at 38 to 50, a view along a whole street at 45 to
+- [ ] Not everything is at 60 in the last `.nro` that was measured, in Eden on an i7-7700: the first seconds of the intro film run at 38 to 50, a view along a whole street at 45 to
   60. The thread that runs the game is the limit there, the vector unit's is close behind.
 - [ ] Sound was measured, not listened to. It is silent for about 40 s between the skipped film and the first cutscene, mostly loading
   screens; not compared with the PC build.
@@ -232,3 +235,62 @@ cutscene to the end; the 40 s between them, mostly loading screens, are silent. 
 
 **On the PC** `ecstasy explore` now gets from a cold start into the first mission by itself, and one of its two routes passes it. Two runs of 14,400
 frames with random buttons after that met no missing code, no new vector program and no new place that reaches a device.
+
+### 2026-12-28: launcher, menu, settings, wide screen, 2x and 3x
+
+The `.nro` starts with a launcher now, and both sticks (L3 + R3) open the same pages in the game. That code is the port's own and lives in
+`port/`; ps22switch only got the hooks for it (`patches/0014`). It was used in Eden with the Switch's buttons; what
+was not is in the list at the end.
+
+**Settings.** The game keeps its options only inside a save game, so they were gone whenever it was closed without saving. The place of each
+option was found by switching it in the pause menu and comparing the PS2's memory before and after; the limits are those of the menu's code.
+They go to `settings.ini` as soon as the player changes one, and back into the game wherever it sets them itself: at its start, at a new game,
+after loading a save game (that last one is only read in the code, never run).
+
+**Wide screen.** The game has the option: it draws for a 16:9 television and squeezes that into its 4:3 picture, for the television to stretch.
+The picture now follows it, 16:9 with the option on and 4:3 with it off. Compared on two pictures of one place: the game's wide mode shows the same
+width of the scene and cuts it at the top and the bottom; radar and HUD are stretched. That is what the game draws, so it was left like that.
+
+**Anti-aliasing and upscaling** (`patches/0013`) are two separate switches. Upscaling draws the game at 2x or 3x the PS2's resolution. At first
+it did nothing: the game leaves its drawing limits open at 2048 x 2048, and a check of the size refused that. Anti-aliasing smooths the edges of
+the finished picture, at every resolution.
+
+**100 % speed, neither less nor more.** The game counts the refreshes of the screen and moves everything by the time that passed.
+
+- After a hitch the limiter made up for four refreshes, so the game ran up to 4 % too fast for a second. Now it is one, and the sound may steer
+  the clock by half a percent instead of one.
+- "Hold full speed" (on unless switched off): when the machine is late, the game's thread is held for a refresh or two. The game then makes
+  fewer pictures and moves further in each, as on the PS2 in a heavy scene. Forced on the PC to 20 pictures a second over 1,200 refreshes: 414
+  pictures instead of 620, and the clock in the game had moved by 20 minutes instead of 19.
+
+**Speed** (`patches/0011`, `0012`)
+
+- **Vector programs:** nearly nobody reads the flags of the vector units, but every instruction kept them. A program now has a second, quick form
+  where the translator works out which flags count; the full form runs when it matters.
+- **Float arithmetic:** operations in a row are checked together instead of one by one.
+- **Disc:** the thread that runs the game stood still for the file system at every read. Another one fetches the data now, in the time the PS2's
+  drive would need anyway.
+
+**Faults that only showed in Eden with real buttons**
+
+- **Saving worked once.** The Switch does not rename a file over an existing one, so `settings.ini` and the memory card were written the first
+  time and never again. The same goes for a console. An interrupted write is put right at the next start.
+- **No sound after the launcher.** Eden goes on treating memory that was a screen buffer as the graphics chip's; a thread's stack in it failed.
+  The launcher keeps its 11 MB now.
+- **Lost button presses in the launcher:** drawing its background took half a second. Now 7 ms.
+- **A and B were swapped in the menu**, because the game's Cross is the lower button.
+- **Switching anti-aliasing on froze the picture for 8 s.** Eden translates every place of a shader that reads the picture by itself, slowly, and
+  this one had 116. Written with loops it has a few. Calculated on two pictures, a colour differs by
+  1 of 255 at most; the new form has not run in Eden yet.
+
+**Is it still the same game?** The machine state after the same frames on the PC, this build against the last one: 0 of 46 million bytes differ in
+the street scene (300), the city by day (500, with buttons) and the film (500). In the first mission (500, with buttons) 2 bytes differ, the
+sticky overflow and invalid bits of the float unit's status, which no instruction of the game reads. At 1x the pictures of three scenes are the old ones, dot
+for dot. In the first mission thin lines in the sky are new; the exact way of drawing (on the processor's rules, slow) shows them too.
+
+**Written, not run yet**
+
+- The launcher's upscaling did not count at the start: ps22switch's own `keys.ini` remembers the size of the last run, and that won. Changed.
+- A quick load brought the settings of back then along, and they went into `settings.ini` as if the player had chosen them. Changed.
+- Not seen in Eden: 3x, switching the resolution while the game runs, the speed display, a picture with anti-aliasing close up.
+- No speeds here: the profile was recorded again (six scenes), but no `.nro` was built with it, and the PC was busy with other work.

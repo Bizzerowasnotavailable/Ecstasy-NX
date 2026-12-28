@@ -1,0 +1,305 @@
+diff --git a/runtime/include/ps2/disc.hpp b/runtime/include/ps2/disc.hpp
+index 435e31e..4ffec6c 100644
+--- a/runtime/include/ps2/disc.hpp
++++ b/runtime/include/ps2/disc.hpp
+@@ -24,6 +24,7 @@ bool open(const std::string &path);
+ bool open(const std::string &name, std::uint64_t size, Reader reader, Probe probe = {});
+ bool is_open();
+ bool read(std::uint32_t sector, std::uint32_t count, void *out);
++// Whether the image has these sectors at hand. For a file this also starts to fetch them, for the read() that follows.
+ bool ready(std::uint32_t sector, std::uint32_t count);
+ // Sectors read since the start: the picture pace reads it once a refresh to see that the game is loading. Not part of a
+ // save state.
+diff --git a/runtime/src/disc.cpp b/runtime/src/disc.cpp
+index 62d6600..6378e09 100644
+--- a/runtime/src/disc.cpp
++++ b/runtime/src/disc.cpp
+@@ -6,14 +6,22 @@
+ #include "load_stats.hpp"
+ 
+ #include <algorithm>
++#include <array>
+ #include <atomic>
+ #include <cctype>
++#include <condition_variable>
+ #include <cstdio>
+ #include <cstring>
+ #include <map>
+ #include <memory>
++#include <mutex>
+ #include <set>
+ #include <string_view>
++#include <thread>
++
++#ifdef __SWITCH__
++#include <switch.h>
++#endif
+ 
+ namespace ps2::disc {
+ 
+@@ -34,6 +42,112 @@ std::map<std::string, Entry> g_index1;
+ bool g_walking_layer1 = false;
+ bool g_indexed = false;  // the reads while the file system is being read are not the game's
+ 
++// The drive is told of a read a while before the game gets the data (ready(), at the read's start; read(), at its end), as a real one needs
++// that long. In that time a thread of its own fetches the sectors, so the emulation thread only copies them: it used to stand still for the
++// file system at every read, which a game that streams its world does several times a second.
++class Ahead {
++public:
++    // Fetches these sectors, unless they are on their way already.
++    void want(std::uint32_t sector, std::uint32_t count) {
++        if (!count || count > kMost) return;
++        const std::unique_lock hold(lock_);
++        Job *place = nullptr;
++        for (Job &j : jobs_) {
++            if (j.state != Job::kNone && j.sector == sector && j.count == count) return;
++            if (j.state != Job::kReading && (!place || j.order < place->order)) place = &j;
++        }
++        if (!place) return;
++        *place = {Job::kAsked, sector, count, ++order_, 0, std::move(place->data)};
++        if (!started_) {
++            started_ = true;
++            new std::thread([this] { work(); });  // never joined, and not detached: the Switch's library cannot do that
++        }
++        asked_.notify_one();
++    }
++
++    // The sectors, when they were asked for (with others round them, maybe) and are all there. Waits for a read that is under way.
++    bool take(std::uint32_t sector, std::uint32_t count, void *out) {
++        std::unique_lock hold(lock_);
++        const auto holds = [&](const Job &j) { return j.state != Job::kNone && j.sector <= sector && std::uint64_t{sector} + count <= std::uint64_t{j.sector} + j.count; };
++        for (Job &j : jobs_) {
++            if (!holds(j)) continue;
++            if (j.state == Job::kAsked) {  // not begun: the caller is as quick
++                j.state = Job::kNone;
++                return false;
++            }
++            done_.wait(hold, [&] { return j.state != Job::kReading; });
++            const std::size_t at = std::size_t{sector - j.sector} * kSector, bytes = std::size_t{count} * kSector;
++            if (j.state != Job::kDone || !holds(j) || j.got < at + bytes) return false;
++            std::memcpy(out, j.data.data() + at, bytes);
++            if (j.sector == sector && j.count == count) j.state = Job::kNone;
++            return true;
++        }
++        return false;
++    }
++
++    // Another image: what was asked of the old one is of no use.
++    void forget() {
++        std::unique_lock hold(lock_);
++        done_.wait(hold, [&] { return std::none_of(jobs_.begin(), jobs_.end(), [](const Job &j) { return j.state == Job::kReading; }); });
++        for (Job &j : jobs_) j.state = Job::kNone;
++    }
++
++    std::size_t fetch(std::uint64_t offset, void *out, std::size_t bytes) {  // one reader at a time: the image is one open file
++        const std::lock_guard hold(file_);
++        return g_reader(offset, out, bytes);
++    }
++
++private:
++    struct Job {
++        enum State { kNone, kAsked, kReading, kDone } state = kNone;
++        std::uint32_t sector = 0, count = 0;
++        std::uint64_t order = 0;
++        std::size_t got = 0;
++        std::vector<std::uint8_t> data;
++    };
++    static constexpr std::uint32_t kMost = 1024;  // sectors: the sound processor has room for no more
++
++    void work() {
++#ifdef __SWITCH__
++        // It waits for the card nearly all the time. Above the drawing thread, whose core it may be on: the emulation thread waits for it.
++        svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2B);
++#endif
++        std::unique_lock hold(lock_);
++        for (;;) {
++            Job *next = nullptr;
++            for (Job &j : jobs_)
++                if (j.state == Job::kAsked && (!next || j.order < next->order)) next = &j;
++            if (!next) {
++                asked_.wait(hold);
++                continue;
++            }
++            next->state = Job::kReading;
++            const std::size_t bytes = std::size_t{next->count} * kSector;
++            const std::uint64_t offset = std::uint64_t{next->sector} * kSector;
++            hold.unlock();
++            if (next->data.size() < bytes) next->data.resize(bytes);
++            const std::size_t got = fetch(offset, next->data.data(), bytes);
++            hold.lock();
++            next->got = got;
++            next->state = Job::kDone;
++            done_.notify_all();
++        }
++    }
++
++    std::mutex lock_, file_;
++    std::condition_variable asked_, done_;
++    std::array<Job, 4> jobs_;
++    std::uint64_t order_ = 0;
++    bool started_ = false;
++};
++Ahead &ahead() {  // never destroyed: its thread runs until the program ends
++    static Ahead *const a = new Ahead;
++    return *a;
++}
++
++// Straight into the caller's buffer: the C library's own is a few KiB, and every refill of it would be a call to the file system.
++void unbuffered(std::FILE *f) { std::setvbuf(f, nullptr, _IONBF, 0); }
++
+ std::uint32_t u32(const std::uint8_t *p) {
+     std::uint32_t v;
+     std::memcpy(&v, p, 4);
+@@ -136,6 +250,7 @@ bool open_parts(const std::string &path) {
+             return false;
+         }
+         std::fprintf(stderr, "[disc] part %s%s: %lld bytes\n", path.c_str(), suffix, end);
++        unbuffered(f);
+         parts.push_back({std::move(file), total, static_cast<std::uint64_t>(end)});
+         total += static_cast<std::uint64_t>(end);
+     }
+@@ -185,6 +300,7 @@ bool open(const std::string &path) {
+         std::fclose(file);
+         return false;
+     }
++    unbuffered(file);
+     // A second image (a disc swap) replaces the first: its file is closed once the reader no longer uses it, so it is neither
+     // leaked nor kept locked.
+     std::FILE *previous = g_file;
+@@ -203,6 +319,7 @@ bool open(const std::string &path) {
+ }
+ 
+ bool open(const std::string &name, std::uint64_t size, Reader reader, Probe probe) {
++    ahead().forget();
+     g_reader = std::move(reader);
+     g_probe = std::move(probe);
+     g_size = size;
+@@ -243,7 +360,7 @@ bool read(std::uint32_t sector, std::uint32_t count, void *out) {
+     const std::size_t want = static_cast<std::size_t>(count) * kSector;
+     if (cost::on()) cost::g_disc_bytes += want;
+     const auto started = hitch::on() ? hitch::Clock::now() : hitch::Clock::time_point{};
+-    const std::size_t got = g_reader(static_cast<std::uint64_t>(sector) * kSector, out, want);
++    const std::size_t got = ahead().take(sector, count, out) ? want : ahead().fetch(static_cast<std::uint64_t>(sector) * kSector, out, want);
+     if (hitch::on()) {  // PS2_HITCH_LOG=<ms>: a disc read that held the game up (one third of the limit, since a frame has other work too)
+         const double ms = hitch::ms_since(started);
+         if (ms > hitch::threshold_ms() / 3) std::fprintf(stderr, "[hitch] disc read of %u sectors at sector %u (%.1f MB) took %.1f ms\n", count, sector, want / 1048576.0, ms);
+@@ -289,6 +406,7 @@ void self_check() {
+ }
+ 
+ bool ready(std::uint32_t sector, std::uint32_t count) {
++    if (!g_probe && g_reader) ahead().want(sector, count);
+     return !g_probe || g_probe(static_cast<std::uint64_t>(sector) * kSector, static_cast<std::size_t>(count) * kSector);
+ }
+ 
+@@ -334,7 +452,7 @@ bool read_boot_file(const std::string &path, std::size_t limit, std::vector<std:
+     }
+     out.resize(entry->size);
+     // Boot is host I/O. Guest read() pads short sector reads with zeroes; here every file byte must be present.
+-    if (g_reader(offset, out.data(), out.size()) != out.size()) {
++    if (ahead().fetch(offset, out.data(), out.size()) != out.size()) {
+         out.clear();
+         why = path + ": short read from the disc image";
+         return false;
+diff --git a/runtime/src/iop/cdvd.cpp b/runtime/src/iop/cdvd.cpp
+index bada392..487b877 100644
+--- a/runtime/src/iop/cdvd.cpp
++++ b/runtime/src/iop/cdvd.cpp
+@@ -173,6 +173,18 @@ void write_clock(std::uint32_t p) {
+ 
+ }
+ 
++// Sectors of the disc into the IOP's memory: read right to their place when that is one piece of its RAM.
++void read_to_iop(std::uint32_t sector, std::uint32_t count, std::uint32_t dst) {
++    const std::size_t bytes = static_cast<std::size_t>(count) * disc::kSector;
++    if (!g_watch_hi && std::uint64_t{phys(dst)} + bytes <= kRamSize) {
++        disc::read(sector, count, ram_ptr(dst));
++        return;
++    }
++    std::vector<std::uint8_t> data(bytes);
++    disc::read(sector, count, data.data());
++    write_block(dst, data.data(), bytes);
++}
++
+ std::vector<std::uint8_t> read_disc_file(const std::string &path) {
+     const auto entry = disc::find(path);
+     if (!entry || entry->directory) return {};
+@@ -247,9 +259,7 @@ void install_cdvd() {
+             schedule(now() + usec_to_cycles(1000), j);
+             return;
+         }
+-        std::vector<std::uint8_t> data(static_cast<std::size_t>(j.b) * disc::kSector);
+-        disc::read(j.a, j.b, data.data());
+-        for (std::size_t i = 0; i < data.size(); ++i) write8(j.c + static_cast<std::uint32_t>(i), data[i]);
++        read_to_iop(j.a, j.b, j.c);
+         finish_command(kFuncRead);
+     });
+     register_hle_library("cdvdman", 0x0101);
+@@ -458,9 +468,7 @@ void install_cdvd() {
+         if (trace_cd()) std::fprintf(stderr, "[cd] StRead %u sectors from %u to 0x%08X mode %u\n", sectors, g_st.position, dst, arg(c, 2));
+         if (error) write32(error, 0);
+         if (!g_st.active || sectors == 0 || (dst & 0x1FFFFFFFu) >= kRamSize) { c.r[2] = 0; return; }
+-        std::vector<std::uint8_t> data(static_cast<std::size_t>(sectors) * disc::kSector);
+-        disc::read(g_st.position, sectors, data.data());
+-        for (std::size_t i = 0; i < data.size(); ++i) write8(dst + static_cast<std::uint32_t>(i), data[i]);
++        read_to_iop(g_st.position, sectors, dst);
+         g_st.position += sectors;
+         c.r[2] = sectors;
+     });
+diff --git a/runtime/src/iop/cdvdfsv.cpp b/runtime/src/iop/cdvdfsv.cpp
+index 211b243..233687d 100644
+--- a/runtime/src/iop/cdvdfsv.cpp
++++ b/runtime/src/iop/cdvdfsv.cpp
+@@ -100,9 +100,7 @@ void install_cdvdfsv() {
+             schedule(now() + usec_to_cycles(1000), j);
+             return;
+         }
+-        std::vector<std::uint8_t> data(static_cast<std::size_t>(j.b) * disc::kSector);
+-        disc::read(j.a, j.b, data.data());
+-        for (std::size_t i = 0; i < data.size(); ++i) write8(j.c + static_cast<std::uint32_t>(i), data[i]);
++        read_to_iop(j.a, j.b, j.c);
+         sif::complete_call(0x80000595u);
+     });
+     // cdvdfsv's RPC threads (ps2sdk iop/cdvd/cdvdfsv cdvdfsv.c, AFL-2.0): one serves init (0x80000592), sceCdDiskReady (0x8000059A) and
+diff --git a/runtime/src/iop/hw.cpp b/runtime/src/iop/hw.cpp
+index 0ea00e3..4a36982 100644
+--- a/runtime/src/iop/hw.cpp
++++ b/runtime/src/iop/hw.cpp
+@@ -78,6 +78,14 @@ void write8(std::uint32_t a, std::uint8_t v) {
+     hw::write(p, v, 1);
+ }
+ 
++void write_block(std::uint32_t a, const std::uint8_t *data, std::size_t bytes) {
++    if (!g_watch_hi && std::uint64_t{phys(a)} + bytes <= kRamSize) {
++        std::memcpy(ram_ptr(a), data, bytes);
++        return;
++    }
++    for (std::size_t i = 0; i < bytes; ++i) write8(a + static_cast<std::uint32_t>(i), data[i]);
++}
++
+ void write16(std::uint32_t a, std::uint16_t v) {
+     const std::uint32_t p = phys(a);
+     if (g_watch_hi) watch_store(p, 2, v);
+diff --git a/runtime/src/iop/iop.hpp b/runtime/src/iop/iop.hpp
+index 57d0db8..3beb0fe 100644
+--- a/runtime/src/iop/iop.hpp
++++ b/runtime/src/iop/iop.hpp
+@@ -55,6 +55,7 @@ std::uint8_t read8(std::uint32_t a);
+ std::uint16_t read16(std::uint32_t a);
+ std::uint32_t read32(std::uint32_t a);
+ void write8(std::uint32_t a, std::uint8_t v);
++void write_block(std::uint32_t a, const std::uint8_t *data, std::size_t bytes);  // write8 for every byte
+ void write16(std::uint32_t a, std::uint16_t v);
+ void write32(std::uint32_t a, std::uint32_t v);
+ // PS2_WATCH_IOP (hw.cpp): the library functions that write memory on the IOP's behalf say so here
+diff --git a/runtime/src/iop/kernel.hpp b/runtime/src/iop/kernel.hpp
+index b2cb83f..3ca2b64 100644
+--- a/runtime/src/iop/kernel.hpp
++++ b/runtime/src/iop/kernel.hpp
+@@ -137,6 +137,7 @@ void vblank_edge(bool start);
+ void install_sif();
+ void install_cdvdfsv();
+ void install_cdvd();
++void read_to_iop(std::uint32_t sector, std::uint32_t count, std::uint32_t dst);  // sectors of the disc into the IOP's memory (cdvd.cpp)
+ std::uint32_t cd_status();
+ std::uint64_t cd_ee_seek_cycles(std::uint32_t lsn, std::uint32_t sectors);  // PS2_CD_SEEK_MS for a read of the EE (cdvdfsv.cpp), 0 without it
+ std::uint32_t cd_tray_req(std::uint32_t mode);

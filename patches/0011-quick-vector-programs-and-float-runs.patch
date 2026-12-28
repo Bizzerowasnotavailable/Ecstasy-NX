@@ -1,0 +1,2440 @@
+diff --git a/recomp/codegen.cpp b/recomp/codegen.cpp
+index 11a7900..fa246e3 100644
+--- a/recomp/codegen.cpp
++++ b/recomp/codegen.cpp
+@@ -480,7 +480,8 @@ private:
+     }
+ 
+     void open_function(std::uint32_t s, std::uint32_t end) {
+-        out_ << "\n" << (callees_.count(s) ? "" : "static ") << "void " << fn_name(s) << "(Cpu &c, [[maybe_unused]] std::uint32_t entry, std::uint32_t depth) {\n";
++        // __restrict: the state of the processor is reached through c alone, so a store to guest memory leaves what was read of it valid.
++        out_ << "\n" << (callees_.count(s) ? "" : "static ") << "void " << fn_name(s) << (pointers_ ? "(Cpu &__restrict c" : "(Cpu &c") << ", [[maybe_unused]] std::uint32_t entry, std::uint32_t depth) {\n";
+         if (relocatable_) out_ << "    [[maybe_unused]] const std::uint32_t B = c.base;\n";
+         const auto next = std::upper_bound(starts_.begin(), starts_.end(), s);
+         const std::uint32_t stop = next == starts_.end() ? end : *next;
+@@ -772,6 +773,193 @@ private:
+         line(std::format("p{} = p{}{};", d->to, d->from, d->add < 0 ? std::format(" - {}", -d->add) : d->add ? std::format(" + {}", d->add) : ""));
+     }
+ 
++    // ---- Runs of float instructions (ps2/fpu.hpp, namespace run)
++    // The arithmetic flags of FCR31 (overflow, underflow, division by zero, invalid) are only worked out for a program that can read them: one
++    // with a CFC1 of that register anywhere, whether or not the analysis took the place for code.
++    bool float_flags_read() {
++        if (!float_flags_read_) {
++            float_flags_read_ = false;
++            for (std::uint32_t a = p_.base; a < p_.end; a += 4)
++                if (const auto word = image_.word(a); word && (*word & 0xFFE0FFFFu) == 0x4440F800u) float_flags_read_ = true;
++        }
++        return *float_flags_read_;
++    }
++    bool float_runs() { return pointers_ && !dry_ && !collecting_ && !relocatable_ && !float_flags_read(); }
++
++    enum class Beside { No, Integer, Load, Arithmetic };
++
++    static bool float_arithmetic(Op op) {
++        switch (op) {
++        case AddS: case SubS: case MulS: case DivS: case SqrtS: case RsqrtS: case AddaS: case SubaS: case MulaS: case MaddS: case MsubS: case MaddaS: case MsubaS:
++        case AbsS: case NegS: case MovS: case CvtSW: case CvtWS: case MaxS: case MinS: case CF: case CEq: case CLt: case CLe: return true;
++        default: return false;
++        }
++    }
++    // Whether the instruction i can be part of a run: arithmetic, a value for a float register, or something that only touches integer registers
++    // and reads no float register the run has written (`written`). All of the last two are done in their order before the arithmetic.
++    Beside beside(const Insn &i, const Regs &st, std::uint32_t written) const {
++        if (float_arithmetic(i.op)) return Beside::Arithmetic;
++        switch (i.op) {
++        case Mtc1: return Beside::Load;
++        case Lwc1: return host_address(i, st).empty() ? Beside::No : Beside::Load;
++        case Mfc1: return written >> i.fs() & 1u ? Beside::No : Beside::Integer;
++        case Lb: case Lbu: case Lh: case Lhu: case Lw: case Lwu: case Ld: case Lq: return host_address(i, st).empty() ? Beside::No : Beside::Integer;
++        case Sll: case Srl: case Sra: case Sllv: case Srlv: case Srav: case Movz: case Movn: case Addu: case Subu: case And: case Or: case Xor: case Nor: case Slt: case Sltu:
++        case Daddu: case Dsubu: case Dsll: case Dsrl: case Dsra: case Dsll32: case Dsrl32: case Dsra32: case Dsllv: case Dsrlv: case Dsrav: case Addiu: case Daddiu: case Slti:
++        case Sltiu: case Andi: case Ori: case Xori: case Lui: return Beside::Integer;
++        default: return Beside::No;
++        }
++    }
++
++    // The arithmetic of a run while it is written down
++    struct FloatRun {
++        struct Value {
++            std::string text;                          // a local variable, a number or the register in memory
++            std::optional<std::uint32_t> number;
++            bool positive = false, normal = false;     // its sign bit is clear; it is a result, so no denormal
++        };
++        struct Step { std::string name, quick, model; bool condition; };
++        std::map<std::uint32_t, Value> now;            // float registers written so far; 32 is the accumulator
++        std::vector<Step> steps;
++        std::string condition;                         // the last comparison
++        std::vector<std::string> before;               // what is read in front of the arithmetic
++        int names = 0;
++    };
++    static constexpr std::uint32_t kAccumulator = 32;
++
++    FloatRun::Value float_value(const FloatRun &run, std::uint32_t reg) const {
++        if (const auto it = run.now.find(reg); it != run.now.end()) return it->second;
++        return {reg == kAccumulator ? std::string("c.facc") : f(reg), {}, false, false};
++    }
++
++    void float_step(FloatRun &run, const Insn &i) {
++        using Value = FloatRun::Value;
++        const Value x = float_value(run, i.fs()), y = float_value(run, i.ft()), acc = float_value(run, kAccumulator);
++        const bool same = x.text == y.text, product_positive = same || (x.positive && y.positive);
++        // the multiplier's missing unit (fp::ee::run::mul) cannot happen; in a square the same bits would have to be set and clear
++        const char *even = same || (y.number && !(*y.number & 2u)) || (x.number && (*x.number & 0x3FFFFFu)) ? "true" : "false";
++        const auto step = [&](std::uint32_t to, bool positive, bool normal, const std::string &quick, const std::string &model) {
++            const std::string name = std::format("t{}", run.names++);
++            run.steps.push_back({name, quick, model, false});
++            run.now[to] = {name, {}, positive, normal};
++        };
++        const auto call = [&](const char *fn, const std::string &a, const std::string &b) { return std::format("fp::ee::run::{}({}, {}, bad)", fn, a, b); };
++        const auto model = [&](const char *fn, const std::string &a, const std::string &b) { return std::format("fp::ee::run::{}({}, {})", fn, a, b); };
++        const auto key = [&](const Value &v) { return std::format("fp::{}({})", v.normal ? "ee::run::key_of_result" : "key", v.text); };
++        const auto compare = [&](const char *how) {
++            const std::string name = std::format("k{}", run.names++), text = how ? std::format("{} {} {}", key(x), how, key(y)) : "false";
++            run.steps.push_back({name, text, text, true});
++            run.condition = name;
++        };
++        const std::uint32_t to = i.op == AddaS || i.op == SubaS || i.op == MulaS || i.op == MaddaS || i.op == MsubaS ? kAccumulator : i.fd();
++        switch (i.op) {
++        case AddS: case AddaS: {
++            const bool one_sign = x.positive && y.positive;
++            step(to, one_sign, true, call(one_sign ? "add<true>" : "add", x.text, y.text), model("slow_add", x.text, y.text));
++            break;
++        }
++        case SubS: case SubaS: step(to, false, true, call("sub", x.text, y.text), model("slow_sub", x.text, y.text)); break;
++        case MulS: case MulaS: step(to, product_positive, true, call(std::format("mul<{}>", even).c_str(), x.text, y.text), model("slow_mul", x.text, y.text)); break;
++        case MaddS: case MaddaS: case MsubS: case MsubaS: {
++            const bool minus = i.op == MsubS || i.op == MsubaS, one_sign = !minus && acc.positive && product_positive;
++            const std::string first = minus ? x.text + " ^ fp::kSign" : x.text;
++            step(to, one_sign, true, std::format("fp::ee::run::madd<{}, {}>({}, {}, {}, bad)", one_sign, even, acc.text, first, y.text),
++                 std::format("fp::ee::run::slow_madd({}, {}, {})", acc.text, first, y.text));
++            break;
++        }
++        case DivS: step(to, x.positive && y.positive, true, call("div", x.text, y.text), model("slow_div", x.text, y.text)); break;
++        case SqrtS: step(to, true, true, std::format("fp::ee::run::sqrt({}, bad)", y.text), std::format("fp::ee::run::slow_sqrt({})", y.text)); break;
++        case RsqrtS: step(to, x.positive, true, model("rsqrt", x.text, y.text), model("rsqrt", x.text, y.text)); break;
++        case AbsS: step(to, true, x.normal, x.text + " & fp::kAbs", x.text + " & fp::kAbs"); break;
++        case NegS: step(to, false, x.normal, x.text + " ^ fp::kSign", x.text + " ^ fp::kSign"); break;
++        case MovS:
++            if (run.now.count(i.fs())) run.now[to] = x;
++            else float_load(run, to, x.text, {});
++            break;
++        case CvtSW: step(to, false, true, std::format("fp::ee::run::cvt_s_w({})", x.text), std::format("fp::cvt_s_w({})", x.text)); break;
++        case CvtWS: step(to, false, false, std::format("fp::ee::run::cvt_w_s({}, bad)", x.text), std::format("fp::cvt_w_s({})", x.text)); break;
++        case MaxS: step(to, false, false, std::format("fp::max({}, {})", x.text, y.text), std::format("fp::max({}, {})", x.text, y.text)); break;
++        case MinS: step(to, false, false, std::format("fp::min({}, {})", x.text, y.text), std::format("fp::min({}, {})", x.text, y.text)); break;
++        case CF: compare(nullptr); break;
++        case CEq: compare("=="); break;
++        case CLt: compare("<"); break;
++        case CLe: compare("<="); break;
++        default: throw std::runtime_error(std::string("no float arithmetic: ") + name(i.op));
++        }
++    }
++    // A value that goes into a float register as it is. Read at once: an instruction behind it may change where it comes from.
++    void float_load(FloatRun &run, std::uint32_t to, const std::string &from, std::optional<std::uint32_t> number) {
++        if (number) {
++            run.now[to] = {hex(*number), number, !(*number >> 31), (*number & 0x7FFFFFFFu) == 0 || (*number & 0x7F800000u) != 0};
++            return;
++        }
++        const std::string name = std::format("v{}", run.names++);
++        line(std::format("const std::uint32_t {} = {};", name, from));
++        run.now[to] = {name, {}, false, false};
++    }
++
++    void float_finish(const FloatRun &run) {
++        const auto uses_bad = [](const FloatRun::Step &s) { return s.quick.ends_with("bad)"); };
++        const bool tested = std::any_of(run.steps.begin(), run.steps.end(), uses_bad);
++        if (tested) line("std::uint32_t bad = 0;");
++        for (const auto &s : run.steps) line(std::format("{} {} = {};", s.condition ? "bool" : "std::uint32_t", s.name, s.quick));
++        if (tested) {
++            std::string again;
++            for (const auto &s : run.steps) again += std::format(" {} = {};", s.name, s.model);
++            line(std::format("if (fp::ee::run::failed(bad)) [[unlikely]] {{{} }}", again));
++        }
++        for (const auto &[reg, v] : run.now) line(std::format("{} = {};", reg == kAccumulator ? std::string("c.facc") : f(reg), v.text));
++        if (!run.condition.empty()) line(std::format("fpu_compare(c, {});", run.condition));
++    }
++
++    // Writes the run that starts with the instruction at a (whose register is checked: st) and returns its length; 0 when none starts there.
++    std::size_t float_run(std::uint32_t a, const Regs &st) {
++        std::size_t length = 0;
++        std::uint32_t written = 0;
++        for (std::uint32_t b = a;; b += 4) {
++            if (b != a && (!in_unit(b) || !p_.is_code(b) || labels_.count(b) || barrier(b))) break;
++            const Insn i = at(b);
++            if (flow(i.op) != Flow::None) break;
++            const Regs here = b == a ? st : registers_at(b);
++            if (b != a && needs_check(i, here)) break;
++            const Beside kind = beside(i, here, written);
++            if (kind == Beside::No || (b == a && kind == Beside::Integer)) break;
++            if (kind == Beside::Arithmetic) length = (b - a) / 4u + 1u;
++            if (kind == Beside::Load) written |= 1u << (i.op == Mtc1 ? i.fs() : i.ft());
++            else if (kind == Beside::Arithmetic) written |= 1u << i.fd();  // (a comparison and the accumulator: one register too many, no harm)
++        }
++        if (!length) return 0;
++        line("{");
++        FloatRun run;
++        for (std::uint32_t b = a; b < a + 4u * static_cast<std::uint32_t>(length); b += 4) {
++            const Insn i = at(b);
++            const Regs here = b == a ? st : registers_at(b);
++            if (float_arithmetic(i.op)) {
++                float_step(run, i);
++            } else if (i.op == Lwc1) {
++                float_load(run, i.ft(), std::format("hld32({})", host_address(i, here)), {});
++            } else if (i.op == Mtc1) {
++                const bool known = !i.rt() || here.constant(i.rt());
++                float_load(run, i.fs(), w(i.rt()), known ? std::optional(i.rt() ? here.value[i.rt()] : 0u) : std::nullopt);
++            } else {
++                now_ = &here;
++                simple(i);
++                now_ = nullptr;
++            }
++        }
++        float_finish(run);
++        line("}");
++        return length;
++    }
++    // A single one, where no run can start (a delay slot)
++    void float_alone(const Insn &i) {
++        FloatRun run;
++        line("{");
++        float_step(run, i);
++        float_finish(run);
++        line("}");
++    }
++
+     void write_body(std::uint32_t end) {
+         block_start_ = UINT32_MAX;
+         pending_ = 0;
+@@ -844,7 +1032,10 @@ private:
+                     if (pointers_ && !dry_ && !barrier(a)) {
+                         Regs st = registers_at(a);
+                         if (needs_check(i, st)) write_check(a, registers_to_check(a, st), st);
+-                        if (unaligned_pair(i, st)) {
++                        if (const std::size_t run = float_runs() ? float_run(a, st) : 0) {
++                            advance = run;
++                            pnach_skip_ = run - 1;
++                        } else if (unaligned_pair(i, st)) {
+                             advance = 2;
+                             pnach_skip_ = 1;
+                         } else {
+@@ -2134,6 +2325,7 @@ private:
+         }
+         // Text that calls a function of the runtime which can look at the clock or move it
+         const auto timed = [&](const std::string &text) { line(save() + text + restore()); };
++        if (float_arithmetic(i.op) && float_runs()) return float_alone(i);
+         switch (i.op) {
+         case Sll: if (i.word) set_w(rd, std::format("{} << {}", w(rt), sa)); break;
+         case Srl: set_w(rd, std::format("{} >> {}", w(rt), sa)); break;
+@@ -2645,6 +2837,7 @@ private:
+     // Host pointers: only for the plain layout of a program's own code (direct calls, no links that the game fills in while it runs).
+     const bool pointers_ = options_.host_pointers && direct_ && !relocatable_ && !links_;
+     std::vector<std::optional<Regs>> regs_;  // what is known in front of every instruction of the unit; none: nothing goes there
++    std::optional<bool> float_flags_read_;   // whether anything in the program reads FCR31
+     const Regs *now_{};                      // the same for the instruction simple() is writing in its place; null: checked accesses
+     bool in_slots_{};                        // slot_flow is writing (local_budget)
+     // Phase 2 M2.5 Tier 1 (fast host float with settle clamping) for the listed functions only: pc is in a listed
+diff --git a/recomp/vu0_quick.hpp b/recomp/vu0_quick.hpp
+new file mode 100644
+index 0000000..51492ba
+--- /dev/null
++++ b/recomp/vu0_quick.hpp
+@@ -0,0 +1,522 @@
++// The quick form of a VU0 program. Included by vurecomp_gen.cpp, inside its unnamed namespace.
++//
++// The full form (generate()) does what the unit does pair by pair: every result is looked at for a number the host's arithmetic cannot
++// stand for (an exponent of 255), every flag goes through a model of the pipeline that counts cycles, and every register lives in memory.
++// A game's collision test runs such a program thousands of times a picture, a hundred pairs each time, and nearly always none of that
++// matters. The quick form
++//   - keeps the registers in local variables and writes them back at the end of the program;
++//   - follows the pipeline here and not while it runs: a pair is written once for every state the pipeline can be in when it issues, so
++//     which result's flags an FMAND sees, which clip an FCAND sees and which quotient an instruction reads is known when the code is written;
++//   - collects the marks of the results and looks at them once, at the end. A marked result means that nothing has been written yet and the
++//     full form runs the program from its start. (On the Switch an infinity or a NaN among the operands is one in the result, so only a
++//     result that is not used by more arithmetic on every way to the end has to be looked at: `watched` below.)
++// A program with something this file does not know (a store, a loop, a jump through a register, a read of the sticky status bits, ...) has no
++// quick form and stays as it was.
++
++// What this form and the one of VU1 (vu1_quick.hpp) share.
++struct QuickVu {
++    using QRead = std::function<ps2::vu::QRead(std::uint32_t pc)>;
++    using Settings = std::vector<std::pair<int, int>>;   // who set some flags last, the newest first, and how many cycles ago (4: or more)
++    static constexpr int kStart = -1;                    // the flags the program starts with
++
++    static unsigned lower_index(std::uint32_t lo) { return (lo >> 25) == 0x40u && (lo & 0x3Cu) == 0x3Cu ? ((lo >> 6) & 31u) * 4u + (lo & 3u) : ~0u; }
++    static bool reads_mac(std::uint32_t lo) { const unsigned op = lo >> 25; return op == 0x18u || op == 0x1Au || op == 0x1Bu || op == 0x16u; }
++    static bool reads_clip(std::uint32_t lo) { const unsigned op = lo >> 25; return op == 0x10u || op == 0x12u || op == 0x13u || op == 0x1Cu; }
++
++    static void age(Settings &set, int cycles) {
++        for (auto &[who, ago] : set) ago = std::min(ago + cycles, 4);
++        for (std::size_t i = 0; i < set.size(); ++i)
++            if (set[i].second == 4) set.resize(i + 1);  // nobody sees what was set before the newest one that is through
++    }
++    static int seen(const Settings &set) { return !set.empty() && set.back().second == 4 ? set.back().first : kStart; }
++
++    // The state index of the stall plan at `to`, as edge() of generate() sets it.
++    static unsigned next_state(const ps2::vu::StallPlan &plan, std::uint32_t pc, std::uint32_t to, unsigned st) {
++        const auto *e = plan.edge(pc, to);
++        if (!e) return 0;
++        return plan.tracked[pc >> 3] && st < e->next.size() ? e->next[st] : e->next[0];
++    }
++};
++
++class QuickVu0 : QuickVu {
++public:
++    using QRead = QuickVu::QRead;
++
++    // `live`: whether the MAC and status flags from before a pair can still be seen by it, by a later one or at the end (generate(), live_in).
++    // `def`: the integer register a pair writes in a way that a branch right behind it does not see yet, or less than 1.
++    QuickVu0(const Program &p, const std::vector<std::uint32_t> &pcs, const std::map<std::uint32_t, Lower> &lowers, const std::map<std::uint32_t, bool> &live,
++             const std::map<std::uint32_t, int> &def, const ps2::vu::StallPlan &plan, QRead q_read)
++        : p_(p), in_(pcs.begin(), pcs.end()), lowers_(lowers), live_(live), def_(def), plan_(plan), q_read_(std::move(q_read)) {
++        find_clip_readers(pcs);
++    }
++
++    // The function, `bool <name>(Vu0Regs &r, const std::uint8_t *mem)`: false when the full form has to run the program. Empty: no quick form.
++    std::string make(const std::string &name) {
++        if (!explore() || !sort()) return {};
++        find_watched();
++        return text(name);
++    }
++
++private:
++    static constexpr std::uint32_t kEnd = 4095u;
++    using Lanes = std::array<std::uint8_t, 33>;          // a set of lanes of every register (8 = x) and of the accumulator
++
++    // What is known when a pair issues.
++    struct State {
++        std::uint32_t pc = 0;
++        unsigned st = 0;                                 // the pipeline state index of the stall plan
++        Settings mac, clip;                              // by the block that set them
++        int quotient = -1;                               // cycles until the quotient on its way is there; -1: none is
++        int branch = -1;                                 // the pair before this one is the branch at that address: this is its delay slot
++        bool ending = false;                             // the pair before this one had the E bit
++        int written = 0, times = 0;                      // the integer register the pairs just before this one wrote, and how many of them
++        auto operator<=>(const State &) const = default;
++    };
++    // What has been written, by a pair or on some way to it.
++    struct Written {
++        std::uint64_t vf = 0;                            // the registers, and the accumulator
++        std::uint32_t vi = 0;
++        bool clip = false, status = false, i = false, q = false;
++        void add(const Written &o) {
++            vf |= o.vf;
++            vi |= o.vi;
++            clip |= o.clip;
++            status |= o.status;
++            i |= o.i;
++            q |= o.q;
++        }
++    };
++    // A pair in one state.
++    struct Block {
++        State in;
++        UpperOp up;
++        std::uint32_t lo = 0, hi = 0;
++        int mac_seen = kStart, clip_seen = kStart;       // for a lower instruction that reads flags: the block that set them
++        bool new_before = false, new_at_lower = false;   // the quotient on its way goes to Q in front of the upper instruction, at the lower one
++        bool pending_at_end = false;                     // a quotient is still on its way behind this pair
++        int next = -1, taken = -1;                       // where it goes on, and where the branch in front of it goes
++        bool ends = false, gives_up = false;             // the program ends behind it; the full form has to run the program
++        int last_mac = kStart;                           // behind it: the block that set the MAC flags last
++        unsigned entered = 0;                            // ways into it
++        unsigned watched = 0;                            // the lanes of its result that are looked at at the end
++        Written written;                                 // behind it
++    };
++
++    bool has_lower(std::uint32_t pc) const { return !(word(p_.code, pc + 4) & 0x80000000u); }
++    static bool sets_mac(const UpperOp &up) { return up.arithmetic(); }
++
++    // Whether this file can write the lower instruction.
++    static bool known_lower(std::uint32_t lo) {
++        const unsigned op = lo >> 25;
++        if (op == 0x40u) {
++            const unsigned funct = lo & 63u;
++            if (funct < 0x3Cu) return funct == 0x30u || funct == 0x31u || funct == 0x32u || funct == 0x34u || funct == 0x35u;
++            switch (lower_index(lo)) {
++            case 0x30u: case 0x31u: case 0x34u: case 0x36u: case 0x38u: case 0x39u: case 0x3Au: case 0x3Bu: case 0x3Cu: case 0x3Du: case 0x3Eu: case 0x68u: case 0x69u: return true;
++            default: return false;
++            }
++        }
++        switch (op) {
++        case 0x00u: case 0x04u: case 0x08u: case 0x09u: case 0x10u: case 0x12u: case 0x13u: case 0x18u: case 0x1Au: case 0x1Bu: case 0x1Cu: case 0x20u: case 0x21u:
++        case 0x28u: case 0x29u: case 0x2Cu: case 0x2Du: case 0x2Eu: case 0x2Fu: return true;
++        case 0x16u: return !((((lo >> 10) & 0x800u) | (lo & 0x7FFu)) & ~0xFu);  // FSAND of the bits of one result
++        default: return false;
++        }
++    }
++
++    // The pairs from which an instruction that reads the clip flags can be reached.
++    void find_clip_readers(const std::vector<std::uint32_t> &pcs) {
++        for (std::uint32_t pc : pcs) clip_ahead_[pc] = has_lower(pc) && reads_clip(word(p_.code, pc));
++        for (bool changed = true; changed;) {
++            changed = false;
++            for (std::uint32_t pc : pcs) {
++                if (clip_ahead_[pc]) continue;
++                bool ahead = false;
++                const auto look = [&](std::uint32_t to) { ahead = ahead || (in_.count(to) && clip_ahead_[to]); };
++                look((pc + 8u) & kEnd);
++                const std::uint32_t before = (pc - 8u) & kEnd;
++                if (in_.count(before) && lowers_.at(before).branch) look(lowers_.at(before).target & kEnd);
++                if (ahead) clip_ahead_[pc] = changed = true;
++            }
++        }
++    }
++
++    int block_of(State s) {
++        if (!live_.at(s.pc)) s.mac.clear();
++        if (!clip_ahead_.at(s.pc)) s.clip.clear();
++        const auto [at, added] = ids_.emplace(std::move(s), static_cast<int>(blocks_.size()));
++        if (added) {
++            blocks_.emplace_back();
++            blocks_.back().in = at->first;
++        }
++        ++blocks_[at->second].entered;
++        return at->second;
++    }
++
++    bool explore() {
++        State first;
++        first.pc = p_.entry & kEnd;
++        first.st = plan_.start;
++        block_of(first);
++        for (std::size_t k = 0; k < blocks_.size(); ++k) {
++            if (blocks_.size() > in_.size() * 4 + 64) return false;
++            Block b = blocks_[k];
++            if (!follow(b, static_cast<int>(k))) return false;
++            b.entered = blocks_[k].entered;
++            blocks_[k] = std::move(b);
++        }
++        return true;
++    }
++
++    bool follow(Block &b, int self) {
++        State s = b.in;
++        const std::uint32_t pc = s.pc;
++        b.lo = word(p_.code, pc);
++        b.hi = word(p_.code, pc + 4);
++        b.up = decode_upper_op(b.hi);
++        const bool lower = has_lower(pc);
++        if (lower && !known_lower(b.lo)) return false;
++        const int cycles = 1 + (plan_.stall_varies[pc >> 3] ? plan_.by_state[pc >> 3].at(s.st) : plan_.stall[pc >> 3]);
++        age(s.mac, cycles);
++        age(s.clip, cycles);
++        if (s.quotient >= 0) s.quotient = std::max(0, s.quotient - cycles);
++        if (ps2::vu::reads_q(b.hi) && s.quotient >= 0) {
++            const ps2::vu::QRead kind = q_read_(pc);
++            b.new_before = kind == ps2::vu::kQNew || (kind == ps2::vu::kQDynamic && s.quotient == 0);
++            if (b.new_before) s.quotient = -1;
++        }
++        if (lower) {
++            if (reads_mac(b.lo)) b.mac_seen = seen(s.mac);
++            if (reads_clip(b.lo)) b.clip_seen = seen(s.clip);
++            const unsigned latency = ps2::vu::q_unit_latency(b.lo, b.hi);
++            if (latency || ps2::vu::waits_q(b.lo, b.hi)) {
++                b.new_at_lower = s.quotient >= 0;
++                s.quotient = latency ? static_cast<int>(latency) : -1;
++            }
++        }
++        if (sets_mac(b.up)) s.mac.insert(s.mac.begin(), {self, 0});
++        if (b.up.kind == UpperOp::Clip) s.clip.insert(s.clip.begin(), {self, 0});
++        // A branch sees an integer register as it was before the pairs right in front of it that write it, up to four of them.
++        const int written = std::max(def_.at(pc), 0);
++        s.times = !written ? 0 : written == s.written ? s.times + 1 : 1;
++        s.written = written;
++        if (s.times > 4) return false;
++        b.pending_at_end = s.quotient >= 0;
++        b.last_mac = s.mac.empty() ? kStart : s.mac.front().first;
++        const auto go = [&](std::uint32_t to) {
++            State n = s;
++            n.pc = to & kEnd;
++            n.st = next_state(plan_, pc, n.pc, b.in.st);
++            n.branch = lower && lowers_.at(pc).branch ? static_cast<int>(pc) : -1;
++            n.ending = (b.hi & 0x40000000u) != 0;
++            return block_of(std::move(n));
++        };
++        if (b.in.ending) {
++            b.ends = true;
++            return true;
++        }
++        bool goes_on = true;
++        if (b.in.branch >= 0) {
++            const std::uint32_t from = static_cast<std::uint32_t>(b.in.branch), target = lowers_.at(from).target & kEnd;
++            if (!in_.count(target)) return false;
++            b.taken = go(target);
++            goes_on = !ps2::vu::is_unconditional(word(p_.code, from));
++        }
++        if (goes_on) {
++            const std::uint32_t next = (pc + 8u) & kEnd;
++            if (in_.count(next)) b.next = go(next);
++            else b.gives_up = true;  // code outside the program
++        }
++        return true;
++    }
++
++    // `order_`: every block behind the ones it can be reached from. false: the program has a loop.
++    bool sort() {
++        std::vector<int> open(blocks_.size(), 0);
++        for (const Block &b : blocks_)
++            for (int to : {b.next, b.taken})
++                if (to >= 0) ++open[to];
++        std::vector<int> ready{0};
++        while (!ready.empty()) {
++            const int k = ready.back();
++            ready.pop_back();
++            order_.push_back(k);
++            for (int to : {blocks_[k].taken, blocks_[k].next})  // the next one is taken off first and so comes right behind this one
++                if (to >= 0 && !--open[to]) ready.push_back(to);
++        }
++        return order_.size() == blocks_.size();
++    }
++
++    // The lane of an operand that goes into lane i of the result.
++    static int lane_of(const UpperOp &up, bool second, int i) {
++        if (up.outer()) return second ? (i + 2) % 3 : (i + 1) % 3;
++        return second && up.src == UpperOp::Bc ? static_cast<int>(up.bc) : i;
++    }
++
++    // A result that an infinity or a NaN can be in has to be looked at, unless it goes into more arithmetic on every way to the end: then that
++    // arithmetic's result is one too, and is looked at itself or goes on in turn. `covered`: the lanes of the registers for which that holds.
++    void find_watched() {
++        std::vector<Lanes> covered(blocks_.size());
++        for (const Block &b : blocks_) {
++            if (b.mac_seen >= 0 && has_lower(b.in.pc) && reads_mac(b.lo)) read_mac_.insert(b.mac_seen);
++            if (b.clip_seen >= 0 && has_lower(b.in.pc) && reads_clip(b.lo)) read_clip_.insert(b.clip_seen);
++            if (b.ends && b.last_mac >= 0) read_mac_.insert(b.last_mac);
++        }
++        for (auto it = order_.rbegin(); it != order_.rend(); ++it) {
++            Block &b = blocks_[*it];
++            Lanes now{};
++            if (b.gives_up) now.fill(15);
++            else if (b.ends) now.fill(0);
++            else if (b.next >= 0 && b.taken >= 0)
++                for (std::size_t i = 0; i < now.size(); ++i) now[i] = covered[b.next][i] & covered[b.taken][i];
++            else now = covered[b.next >= 0 ? b.next : b.taken];
++            const UpperOp &up = b.up;
++            if (up.arithmetic()) b.watched = up.target <= 0 || read_mac_.count(*it) ? up.dest : up.dest & ~now[up.target];
++            if (up.target > 0) now[up.target] &= ~up.dest;
++            if (has_lower(b.in.pc)) {
++                const unsigned index = lower_index(b.lo), dest = (b.lo >> 21) & 15u, ft = (b.lo >> 16) & 31u, fs = (b.lo >> 11) & 31u;
++                const bool load = (b.lo >> 25) == 0u || index == 0x34u || index == 0x36u || index == 0x3Du;
++                if (ft && (load || index == 0x30u || index == 0x31u)) {
++                    const unsigned copied = now[ft] & dest;
++                    now[ft] &= ~dest;
++                    if (index == 0x30u) now[fs] |= copied;
++                    if (index == 0x31u) now[fs] |= (copied >> 1) | ((copied & 1u) << 3);  // MR32: lane x of ft is lane y of fs
++                }
++            }
++            if (up.arithmetic())
++                for (int i = 0; i < 4; ++i) {
++                    if (!lane(up.dest, i)) continue;
++                    now[up.fs] |= 8u >> lane_of(up, false, i);
++                    if (up.src == UpperOp::Vec || up.src == UpperOp::Bc) now[up.ft] |= 8u >> lane_of(up, true, i);
++                    if (up.reads_acc()) now[kAcc] |= 8u >> i;
++                }
++            covered[*it] = now;
++        }
++    }
++
++    static std::string vf_name(int reg) { return reg == kAcc ? "acc" : reg ? std::format("f{}", reg) : "v4u{0u, 0u, 0u, 0x3F800000u}"; }
++    static std::string vi_name(unsigned reg) { return reg ? std::format("i{}", reg) : "0u"; }
++    std::string set_vi(unsigned reg, const std::string &value) {
++        if (!reg) return {};
++        written_.vi |= 1u << reg;
++        return std::format("i{} = ({}) & 0xFFFFu; ", reg, value);
++    }
++    std::string set_vf(int reg, unsigned dest, const std::string &value) {
++        if (reg <= 0 || !dest) return {};
++        written_.vf |= std::uint64_t{1} << reg;
++        return dest == 15u ? std::format("{} = {}; ", vf_name(reg), value) : std::format("{0} = quick::merge<{1}u>({0}, {2}); ", vf_name(reg), dest, value);
++    }
++
++    std::string upper_text(const Block &b, int self, std::string &post) {
++        const UpperOp &up = b.up;
++        if (up.kind == UpperOp::Nop) return {};
++        const std::string fs = vf_name(static_cast<int>(up.fs)), ft = vf_name(static_cast<int>(up.ft));
++        if (up.kind == UpperOp::Clip) {
++            post = "clip = ((clip << 6) | uc) & 0xFFFFFFu; ";
++            written_.clip = true;
++            if (read_clip_.count(self)) post += std::format("c{} = clip; ", self);
++            return std::format("const std::uint32_t uc = quick::clip_bits({}, vswz<3, 3, 3, 3>({})); ", fs, ft);
++        }
++        if (!up.arithmetic() && (up.target <= 0 || !up.dest)) return {};
++        std::string second;
++        switch (up.src) {
++        case UpperOp::Vec: second = ft; break;
++        case UpperOp::Bc: second = up.ft ? std::format("vswz<{0}, {0}, {0}, {0}>({1})", up.bc, ft) : std::format("vsplat({})", vf(0, static_cast<int>(up.bc))); break;
++        case UpperOp::Q: second = "vsplat(q)"; break;
++        default: second = "vsplat(im)"; break;
++        }
++        std::string first = fs, value;
++        if (up.outer()) {
++            first = std::format("vswz<1, 2, 0, 3>({})", first);
++            second = std::format("vswz<2, 0, 1, 3>({})", second);
++        }
++        switch (up.kind) {
++        case UpperOp::Add: value = std::format("vu::v4::add({}, {}, ub)", first, second); break;
++        case UpperOp::Sub: value = std::format("vu::v4::sub({}, {}, ub)", first, second); break;
++        case UpperOp::Mul:
++        case UpperOp::Opmula: value = std::format("vu::v4::mul({}, {}, ub)", first, second); break;
++        case UpperOp::Madd: value = std::format("vu::v4::madd(acc, {}, {}, ub)", first, second); break;
++        case UpperOp::Msub:
++        case UpperOp::Opmsub: value = std::format("vu::v4::msub(acc, {}, {}, ub)", first, second); break;
++        case UpperOp::Max: value = std::format("vu::v4::max({}, {})", first, second); break;
++        case UpperOp::Min: value = std::format("vu::v4::min({}, {})", first, second); break;
++        case UpperOp::Abs: value = std::format("({} & 0x7FFFFFFFu)", first); break;
++        case UpperOp::Ftoi: value = std::format("quick::ftoi({}, {})", first, up.frac); break;
++        case UpperOp::Itof: value = std::format("quick::itof<{}u, {}>({}, marks)", up.dest, up.frac, first); break;
++        default: break;
++        }
++        if (up.arithmetic()) {
++            post = std::format("marks.note<{}u, {}u>(uv, ub); ", up.dest, b.watched);
++            if (read_mac_.count(self)) post += std::format("m{} = uv; ", self);
++        }
++        post += set_vf(up.target, up.dest, "uv");
++        return std::format("{}const v4u uv = {}; ", up.arithmetic() ? "v4u ub{}; " : "", value);
++    }
++
++    std::string mac_seen(const Block &b, const std::string &mask) const {
++        if (b.mac_seen == kStart) return std::format("(r.mac & {})", mask);
++        return std::format("quick::mac<{}u>(m{}, {})", blocks_[b.mac_seen].up.dest, b.mac_seen, mask);
++    }
++    std::string clip_seen(const Block &b) const { return b.clip_seen == kStart ? "r.clip" : std::format("c{}", b.clip_seen); }
++
++    std::string lower_text(const Block &b) {
++        const std::uint32_t w = b.lo;
++        const unsigned op = w >> 25, dest = (w >> 21) & 15u, it = (w >> 16) & 15u, is = (w >> 11) & 15u, id = (w >> 6) & 15u;
++        const unsigned ft = (w >> 16) & 31u, fs = (w >> 11) & 31u, fsf = (w >> 21) & 3u, ftf = (w >> 23) & 3u;
++        const std::uint32_t imm11 = static_cast<std::uint32_t>(static_cast<std::int32_t>(w << 21) >> 21), imm15 = ((w >> 10) & 0x7800u) | (w & 0x7FFu), imm12 = ((w >> 10) & 0x800u) | (w & 0x7FFu);
++        const std::string s = vi_name(is), t = vi_name(it), flush = b.new_at_lower ? "q = qn; " : "";
++        const auto old = [&](unsigned reg) { return reg && b.in.written == static_cast<int>(reg) ? std::string("bk") : vi_name(reg); };
++        const auto sign = [&](unsigned reg) { return std::format("static_cast<std::int16_t>({})", old(reg)); };
++        const auto quadword = [&](const std::string &index) { return std::format("vload_ptr(mem + (({}) & 255u) * 16u)", index); };
++        const auto half = [&](const std::string &index) {
++            for (int i = 0; i < 4; ++i)
++                if (lane(dest, i)) return set_vi(it, std::format("quick::half(mem + (({}) & 255u) * 16u + {}u)", index, i * 4));
++            return std::string();
++        };
++        if (op == 0x40u && (w & 63u) < 0x3Cu) {
++            switch (w & 63u) {
++            case 0x30u: return set_vi(id, std::format("{} + {}", s, t));
++            case 0x31u: return set_vi(id, std::format("{} - {}", s, t));
++            case 0x32u: return set_vi(it, std::format("{} + {}u", s, static_cast<std::uint32_t>(static_cast<std::int32_t>(((w >> 6) & 31u) << 27) >> 27)));
++            case 0x34u: return set_vi(id, std::format("{} & {}", s, t));
++            default: return set_vi(id, std::format("{} | {}", s, t));
++            }
++        }
++        switch (lower_index(w)) {
++        case 0x30u: return set_vf(static_cast<int>(ft), dest, vf_name(static_cast<int>(fs)));
++        case 0x31u: return set_vf(static_cast<int>(ft), dest, std::format("vswz<1, 2, 3, 0>({})", vf_name(static_cast<int>(fs))));
++        case 0x34u: return set_vf(static_cast<int>(ft), dest, quadword(s)) + set_vi(is, s + " + 1u");
++        case 0x36u: return set_vi(is, s + " - 1u") + set_vf(static_cast<int>(ft), dest, quadword(s));
++        case 0x38u:
++            written_.status = written_.q = true;
++            return flush + std::format("qn = quick::div<{}, {}>({}, {}, status, marks); ", fsf, ftf, vf_name(static_cast<int>(fs)), vf_name(static_cast<int>(ft)));
++        case 0x39u:
++            written_.status = written_.q = true;
++            return flush + std::format("qn = quick::sqrt<{}>({}, status); ", ftf, vf_name(static_cast<int>(ft)));
++        case 0x3Au:
++            written_.status = written_.q = true;
++            return flush + std::format("qn = quick::rsqrt<{}, {}>({}, {}, status); ", fsf, ftf, vf_name(static_cast<int>(fs)), vf_name(static_cast<int>(ft)));
++        case 0x3Bu: return flush;
++        case 0x3Cu: return set_vi(it, std::format("{}[{}]", fs ? vf_name(static_cast<int>(fs)) : "(" + vf_name(0) + ")", fsf));
++        case 0x3Du: return set_vf(static_cast<int>(ft), dest, std::format("vsplat(static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int16_t>({}))))", s));
++        case 0x3Eu: return half(s);
++        case 0x68u: return set_vi(it, "0u");
++        case 0x69u: return set_vi(it, "vu::itop(0)");
++        default: break;
++        }
++        switch (op) {
++        case 0x00u: return set_vf(static_cast<int>(ft), dest, quadword(std::format("{} + {}u", s, imm11)));
++        case 0x04u: return half(std::format("{} + {}u", s, imm11));
++        case 0x08u: return set_vi(it, std::format("{} + {}u", s, imm15));
++        case 0x09u: return set_vi(it, std::format("{} - {}u", s, imm15));
++        case 0x10u: return set_vi(1, std::format("({} & 0xFFFFFFu) == {}u ? 1u : 0u", clip_seen(b), w & 0xFFFFFFu));
++        case 0x12u: return set_vi(1, std::format("({} & {}u) ? 1u : 0u", clip_seen(b), w & 0xFFFFFFu));
++        case 0x13u: return set_vi(1, std::format("(({} | {}u) & 0xFFFFFFu) == 0xFFFFFFu ? 1u : 0u", clip_seen(b), w & 0xFFFFFFu));
++        case 0x16u:
++            if (b.mac_seen == kStart) return set_vi(it, std::format("r.status & {}u", imm12));
++            return set_vi(it, std::format("(({0} & 0xFu) ? 1u : 0u) | (({0} & 0xF0u) ? 2u : 0u)", mac_seen(b, "0xFFu")) + std::format(") & ({}u", imm12));
++        case 0x18u: return set_vi(it, std::format("{} == {} ? 1u : 0u", mac_seen(b, "0xFFFFu"), s));
++        case 0x1Au: return set_vi(it, mac_seen(b, s));
++        case 0x1Bu: return set_vi(it, std::format("{} | {}", mac_seen(b, "0xFFFFu"), s));
++        case 0x1Cu: return set_vi(it, clip_seen(b) + " & 0xFFFu");
++        case 0x21u: return set_vi(it, std::format("{}u", (b.in.pc + 16u) / 8u));
++        case 0x28u: return std::format("pend = {} == {}; ", old(is), old(it));
++        case 0x29u: return std::format("pend = {} != {}; ", old(is), old(it));
++        case 0x2Cu: return std::format("pend = {} < 0; ", sign(is));
++        case 0x2Du: return std::format("pend = {} > 0; ", sign(is));
++        case 0x2Eu: return std::format("pend = {} <= 0; ", sign(is));
++        case 0x2Fu: return std::format("pend = {} >= 0; ", sign(is));
++        default: return {};  // B: always taken
++        }
++    }
++
++    std::string text(const std::string &name) {
++        std::vector<std::string> bodies(blocks_.size());
++        for (int k : order_) {
++            Block &b = blocks_[k];
++            std::string post, o;
++            written_ = {};
++            if (b.new_before) o += "q = qn; ";
++            o += upper_text(b, k, post);
++            if (has_lower(b.in.pc)) {
++                // the value of an integer register from before a run of pairs that write it, for a branch behind them
++                const int written = def_.at(b.in.pc);
++                if (written > 0 && written != b.in.written) o += std::format("bk = i{}; ", written);
++                o += lower_text(b);
++            } else {
++                o += std::format("im = {}u; ", b.lo);
++                written_.i = true;
++            }
++            bodies[k] = o + post;
++            b.written.add(written_);
++            for (int to : {b.next, b.taken})
++                if (to >= 0) blocks_[to].written.add(b.written);
++        }
++        std::string o = std::format("static __attribute__((noinline)) bool {}(Vu0Regs &r, [[maybe_unused]] const std::uint8_t *mem) {{\n    quick::Marks marks;\n", name);
++        const auto uses = [&](const std::string &what) {
++            for (const std::string &t : bodies)
++                for (std::size_t at = t.find(what); at != std::string::npos; at = t.find(what, at + 1)) {
++                    const auto part = [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '.'; };
++                    if ((!at || !part(t[at - 1])) && !part(t[at + what.size()])) return true;
++                }
++            return false;
++        };
++        for (int reg = 1; reg <= kAcc; ++reg)
++            if (uses(vf_name(reg))) o += std::format("    v4u {} = vload({});\n", vf_name(reg), raw(reg));
++        for (unsigned reg = 1; reg < 16; ++reg)
++            if (uses(vi_name(reg))) o += std::format("    std::uint32_t i{0} = r.vi[{0}];\n", reg);
++        o += "    [[maybe_unused]] std::uint32_t q = r.q, qn = 0, im = r.i, clip = r.clip, status = r.status, bk = 0;\n    [[maybe_unused]] bool pend = false;\n";
++        for (int k : read_mac_) o += std::format("    v4u m{}{{}};\n", k);
++        for (int k : read_clip_) o += std::format("    std::uint32_t c{} = 0;\n", k);
++        for (std::size_t n = 0; n < order_.size(); ++n) {
++            const int k = order_[n], behind = n + 1 < order_.size() ? order_[n + 1] : -1;
++            const Block &b = blocks_[k];
++            const bool alone = n && b.entered == 1 && (blocks_[order_[n - 1]].next == k || blocks_[order_[n - 1]].taken == k) && goes_to_next(order_[n - 1], k);
++            o += (alone || !n ? std::string("    ") : std::format("Q{}: ", k)) + std::format("{{ {}}}  // {:04X}\n", bodies[k], b.in.pc);
++            if (b.ends) {
++                const Written &w = b.written;
++                o += "    if (marks.any()) return false;\n   ";
++                for (int reg = 1; reg <= kAcc; ++reg)
++                    if (w.vf >> reg & 1u) o += std::format(" vstore({}, {});", raw(reg), vf_name(reg));
++                for (unsigned reg = 1; reg < 16; ++reg)
++                    if (w.vi >> reg & 1u) o += std::format(" r.vi[{0}] = static_cast<std::uint16_t>(i{0});", reg);
++                if (w.i) o += " r.i = im;";
++                if (w.clip) o += " r.clip = clip;";
++                if (w.status) o += " r.status = status;";
++                if (w.q) o += b.pending_at_end ? " r.q = qn;" : " r.q = q;";
++                if (b.last_mac != kStart) o += std::format(" flags(r, m{}, {}u);", b.last_mac, blocks_[b.last_mac].up.dest);
++                const std::uint32_t after = (b.in.pc + 8u) & kEnd;
++                if (b.in.branch < 0) o += std::format(" r.tpc = {}u;", after);
++                else if (ps2::vu::is_unconditional(word(p_.code, static_cast<std::uint32_t>(b.in.branch)))) o += std::format(" r.tpc = {}u;", lowers_.at(static_cast<std::uint32_t>(b.in.branch)).target & kEnd);
++                else o += std::format(" r.tpc = pend ? {}u : {}u;", lowers_.at(static_cast<std::uint32_t>(b.in.branch)).target & kEnd, after);
++                o += "\n    return true;\n";
++                continue;
++            }
++            if (b.taken >= 0 && (b.next >= 0 || b.gives_up)) o += std::format("    if (pend) goto Q{};\n", b.taken);
++            else if (b.taken >= 0 && b.taken != behind) o += std::format("    goto Q{};\n", b.taken);
++            if (b.gives_up) o += "    return false;\n";
++            else if (b.next >= 0 && b.next != behind) o += std::format("    goto Q{};\n", b.next);
++        }
++        return o + "}\n\n";
++    }
++
++    // Block k comes right behind `from` in the text and is reached by running into it, not by a goto.
++    bool goes_to_next(int from, int k) const {
++        const Block &b = blocks_[from];
++        return b.next == k || (b.taken == k && b.next < 0 && !b.gives_up);
++    }
++
++    const Program &p_;
++    std::set<std::uint32_t> in_;
++    const std::map<std::uint32_t, Lower> &lowers_;
++    const std::map<std::uint32_t, bool> &live_;
++    const std::map<std::uint32_t, int> &def_;
++    const ps2::vu::StallPlan &plan_;
++    QRead q_read_;
++    std::map<std::uint32_t, bool> clip_ahead_;
++    std::map<State, int> ids_;
++    std::vector<Block> blocks_;
++    std::vector<int> order_;
++    std::set<int> read_mac_, read_clip_;  // the blocks whose flags are read
++    Written written_;                     // by the pair whose text is being made
++};
+diff --git a/recomp/vu1_quick.hpp b/recomp/vu1_quick.hpp
+new file mode 100644
+index 0000000..1a6781c
+--- /dev/null
++++ b/recomp/vu1_quick.hpp
+@@ -0,0 +1,670 @@
++// The quick form of a VU1 program. Included by vurecomp_gen.cpp behind vu0_quick.hpp, inside its unnamed namespace.
++//
++// The full form (generate()) already lets the processor do the arithmetic the console's way (VuDaz), but it still goes through a model of the
++// pipeline: a flag instruction puts its result into a ring with the cycle it came in, a reader looks for the newest one that is four cycles
++// old, a quotient waits for its cycle, and every register is written to memory as it changes. In a loop over vertices that is three quarters
++// of the instructions. As for VU0 (vu0_quick.hpp), here a pair is written once for every state the pipeline can be in when it issues, so all of
++// that is settled while the code is written, and the registers live in local variables that go back to memory on the ways out.
++//
++// What is different from VU0:
++//   - A VU1 program has loops, and pairs that many ways lead to. So a state does not say who set the flags that can be seen now, only who set
++//     those that cannot be seen yet: each has a variable of its own, and goes from there into the common one (`mac`, `seen`) at the pair where
++//     it is four cycles old. Ways that come together are the same again a few pairs later.
++//   - A pair in two states that make no difference to anything it or a later pair does is one pair: join() puts those together again.
++//   - Nothing is ever given up: the text of the arithmetic is the full form's (upper()), with its bits. Only the wrong start has to be kept
++//     out: sticky status bits still to be gathered, or a quotient or an EFU result of the program before on its way. Then the full form runs.
++//   - The program can go on somewhere else (a jump through a register, a pair left to the interpreter). It leaves the same things behind there
++//     as the full form: the cycle, the waits, the packet on its way.
++// All arithmetic is written back before the last packet is sent, because that sets the processor's rounding back (vkick_last).
++
++class QuickVu1 : QuickVu {
++public:
++    // What generate() knows about the program.
++    struct Facts {
++        const Program &p;
++        const std::vector<std::uint32_t> &pcs;
++        const std::map<std::uint32_t, Lower> &lowers;
++        const std::map<std::uint32_t, int> &def;        // the integer register a pair writes in a way that a branch right behind it does not see yet, or less than 1
++        const std::set<int> &shadowed;                  // the registers that are operands of the arithmetic
++        const ps2::vu::StallPlan &plan;
++        QRead q_read;
++        std::function<bool(std::uint32_t)> hops;        // the pair is left to the interpreter
++        std::function<bool(std::uint32_t)> back;        // the branch taken behind the pair goes back
++        std::function<bool(std::uint32_t)> wraps;       // the way to the next pair goes back
++        std::function<std::string(std::uint32_t)> addr; // an address in the copy of the program that runs
++        std::function<std::string(std::uint32_t, std::string &)> store;  // how a store gets to its quadword (up to the index), and what that has to have declared
++    };
++
++    explicit QuickVu1(Facts facts) : x_(std::move(facts)), in_(x_.pcs.begin(), x_.pcs.end()) {
++        readers(mac_ahead_, reads_mac);
++        readers(clip_ahead_, reads_clip);
++    }
++
++    // The function, as a body of the program (PS2_VU_BODY). Empty: no quick form.
++    std::string make(const std::string &name) {
++        if (!explore()) return {};
++        find_wanted(&Block::mac);
++        find_wanted(&Block::clip);
++        for (Block &b : blocks_) write(b);
++        gather();
++        for (Block &b : blocks_) way_out(b);
++        join();
++        if (stats()) std::fprintf(stderr, "[vu1] quick form of %s: %zu pairs, %zu states, %zu written\n", name.c_str(), x_.pcs.size(), blocks_.size(), kept_);
++        if (kept_ > x_.pcs.size() * 4 + 200) return {};
++        return text(name);
++    }
++
++    static bool stats() {
++        static const bool on = std::getenv("PS2_VU_QUICK_STATS") != nullptr;
++        return on;
++    }
++
++private:
++    static constexpr std::uint32_t kEnd = 16383u;
++    enum Way { kGoesOn, kEnds, kJumps, kLeaves, kFallsOut };
++
++    // What is known when a pair issues.
++    struct State {
++        std::uint32_t pc = 0;
++        unsigned st = 0;                                 // the pipeline state index of the stall plan
++        Settings mac, clip;                              // the settings that cannot be seen yet, by the pair that made them, the newest first
++        bool own_mac = false;                            // the MAC flags that can be seen are a pair's, not the ones the program started with
++        bool flagged = false;                            // some pair has set the MAC flags
++        bool quotient = false;                           // one is on its way
++        int q_left = 0, p_left = 0;                      // cycles until the divide unit and the EFU are through
++        int branch = -1;                                 // the pair before this one is the branch or the jump at that address: this is its delay slot
++        bool ending = false;                             // the pair before this one had the E bit
++        int written = 0, times = 0;                      // the integer register the pairs just before this one wrote, and how many of them
++        auto operator<=>(const State &) const = default;
++    };
++    // What has been written, by a pair or on some way to it.
++    struct Written {
++        std::uint64_t vf = 0;                            // the registers, and the accumulator
++        std::uint32_t vi = 0;
++        bool clip = false, status = false, i = false, q = false;
++        bool add(const Written &o) {
++            const Written was = *this;
++            vf |= o.vf;
++            vi |= o.vi;
++            clip |= o.clip;
++            status |= o.status;
++            i |= o.i;
++            q |= o.q;
++            return !(was == *this);
++        }
++        bool operator==(const Written &) const = default;
++    };
++    // What a pair does with the MAC flags or the clip flags.
++    struct Flags {
++        int lands = -1;                                  // the pair whose setting can be seen from this one on
++        bool reads = false, puts = false;                // its lower instruction reads them, sets them for all to see at once (FCSET)
++        int sets = -1;                                   // the pair itself, when its upper instruction sets them
++        bool land = false, keep = false;                 // somebody wants what lands, what it sets
++        std::set<int> wanted;                            // the settings still wanted in front of the pair (-1: the one that can be seen)
++    };
++    // A pair in one state.
++    struct Block {
++        State in, out;                                   // `out`: behind it, with its own cycle
++        UpperOp up;
++        std::uint32_t lo = 0, hi = 0;
++        int cycles = 0;
++        Flags mac, clip;
++        bool new_before = false, new_at_lower = false;   // the quotient on its way goes to Q in front of the upper instruction, at the lower one
++        Way way = kGoesOn;
++        int next = -1, taken = -1;                       // where it goes on, and where the branch in front of it goes
++        std::string text, leaves;                        // what it does, and what the way out behind it does
++        Written written;
++        int same = -1;                                   // the block that stands for it
++    };
++
++    bool has_lower(std::uint32_t pc) const { return !(word(x_.p.code, pc + 4) & 0x80000000u); }
++
++    // The pairs from which an instruction that reads some flags can be reached.
++    void readers(std::map<std::uint32_t, bool> &ahead, bool (*reads)(std::uint32_t)) const {
++        for (std::uint32_t pc : x_.pcs) ahead[pc] = has_lower(pc) && reads(word(x_.p.code, pc));
++        for (bool changed = true; changed;) {
++            changed = false;
++            for (std::uint32_t pc : x_.pcs) {
++                if (ahead[pc]) continue;
++                bool found = false;
++                const auto look = [&](std::uint32_t to) { found = found || (in_.count(to) && ahead[to]); };
++                look((pc + 8u) & kEnd);
++                const std::uint32_t before = (pc - 8u) & kEnd;
++                if (in_.count(before) && x_.lowers.at(before).branch) look(x_.lowers.at(before).target & kEnd);
++                if (found) ahead[pc] = changed = true;
++            }
++        }
++    }
++
++    int block_of(State s) {
++        if (!mac_ahead_.at(s.pc)) s.mac.clear();
++        if (!clip_ahead_.at(s.pc)) s.clip.clear();
++        const auto [at, added] = ids_.emplace(std::move(s), static_cast<int>(blocks_.size()));
++        if (added) {
++            blocks_.emplace_back();
++            blocks_.back().in = at->first;
++        }
++        return at->second;
++    }
++
++    bool explore() {
++        State first;
++        first.pc = x_.p.entry & kEnd;
++        first.st = x_.plan.start;
++        block_of(first);
++        for (std::size_t k = 0; k < blocks_.size(); ++k) {
++            if (blocks_.size() > 30000) return false;
++            Block b = blocks_[k];
++            if (!follow(b)) return false;
++            blocks_[k] = std::move(b);
++        }
++        return true;
++    }
++
++    // Some cycles on: the newest setting that is four cycles old can be seen now, and hides the ones before it.
++    static int pass(Settings &set, int cycles) {
++        age(set, cycles);
++        const int lands = seen(set);
++        if (lands >= 0) set.pop_back();
++        return lands;
++    }
++    // A pair sets flags. false: it did so less than four cycles ago as well, so there would have to be two variables for it.
++    static bool set_flags(Settings &set, int who) {
++        for (const auto &[other, ago] : set)
++            if (other == who) return false;
++        set.insert(set.begin(), {who, 0});
++        return true;
++    }
++
++    bool follow(Block &b) {
++        State s = b.in;
++        const std::uint32_t pc = s.pc;
++        b.lo = word(x_.p.code, pc);
++        b.hi = word(x_.p.code, pc + 4);
++        if (x_.hops(pc)) {
++            if (s.branch >= 0 || s.ending) return false;
++            b.way = kLeaves;
++            b.out = s;
++            return true;
++        }
++        b.up = decode_upper_op(b.hi);
++        const bool lower = has_lower(pc);
++        const Lower &l = x_.lowers.at(pc);
++        if (lower && !l.supported) return false;
++        b.cycles = 1 + (x_.plan.stall_varies[pc >> 3] ? x_.plan.by_state[pc >> 3].at(s.st) : x_.plan.stall[pc >> 3]);
++        b.mac.lands = pass(s.mac, b.cycles);
++        b.clip.lands = pass(s.clip, b.cycles);
++        s.own_mac |= b.mac.lands >= 0;
++        s.q_left = std::max(0, s.q_left - b.cycles);
++        s.p_left = std::max(0, s.p_left - b.cycles);
++        if (s.quotient && ps2::vu::reads_q(b.hi)) {
++            const ps2::vu::QRead kind = x_.q_read(pc);
++            b.new_before = kind == ps2::vu::kQNew || (kind == ps2::vu::kQDynamic && !s.q_left);
++            if (b.new_before) s.quotient = false;
++        }
++        const int who = static_cast<int>(pc);
++        if (lower) {
++            b.mac.reads = reads_mac(b.lo) && s.own_mac;
++            b.clip.reads = reads_clip(b.lo);
++            b.clip.puts = (b.lo >> 25) == 0x11u;
++            if (b.clip.puts) s.clip.clear();  // FCSET: seen at once, and nothing set before it any more
++            const std::uint32_t q_latency = ps2::vu::q_unit_latency(b.lo, b.hi), p_latency = ps2::vu::p_unit_latency(b.lo, b.hi);
++            if (q_latency || lower_index(b.lo) == 0x3Bu) {
++                b.new_at_lower = s.quotient;
++                s.quotient = q_latency != 0;
++                s.q_left = static_cast<int>(q_latency);
++            }
++            if (p_latency) s.p_left = static_cast<int>(p_latency) - 1;
++            else if (ps2::vu::waits_p(b.lo, b.hi)) s.p_left = 0;
++        }
++        if (upper_sets_flags(b.hi)) {
++            s.flagged = true;
++            b.mac.sets = who;
++            if (mac_ahead_.at(pc) && !set_flags(s.mac, who)) return false;
++        }
++        if (b.up.kind == UpperOp::Clip) {
++            b.clip.sets = who;
++            if (clip_ahead_.at(pc) && !set_flags(s.clip, who)) return false;
++        }
++        // A branch sees an integer register as it was before the pairs right in front of it that write it, up to four of them.
++        const int written = std::max(x_.def.at(pc), 0);
++        s.times = !written ? 0 : std::min(written == s.written ? s.times + 1 : 1, 5);
++        s.written = written;
++        if (b.in.times > 4 && lower && l.branch && l.code.find(std::format("r.vi[{}]", b.in.written)) != std::string::npos) return false;
++        b.out = s;
++        const auto go = [&](std::uint32_t to) {
++            State n = s;
++            n.pc = to & kEnd;
++            n.st = next_state(x_.plan, pc, n.pc, b.in.st);
++            n.branch = lower && (l.branch || l.jump) ? who : -1;
++            n.ending = (b.hi & 0x40000000u) != 0;
++            return block_of(std::move(n));
++        };
++        if (b.in.ending) {
++            b.way = kEnds;
++            return true;
++        }
++        if (b.in.branch >= 0) {
++            const std::uint32_t from = static_cast<std::uint32_t>(b.in.branch);
++            const Lower &before = x_.lowers.at(from);
++            if (before.jump) {
++                b.way = kJumps;
++                return true;
++            }
++            const std::uint32_t target = before.target & kEnd;
++            if (!in_.count(target)) return false;
++            b.taken = go(target);
++            if (ps2::vu::is_unconditional(word(x_.p.code, from))) return true;
++        }
++        const std::uint32_t next = (pc + 8u) & kEnd;
++        if (in_.count(next)) b.next = go(next);
++        else b.way = kFallsOut;
++        return true;
++    }
++
++    // Which settings somebody will look at: backwards over all ways.
++    void find_wanted(Flags Block::*of) {
++        std::vector<std::vector<int>> before(blocks_.size());
++        for (std::size_t k = 0; k < blocks_.size(); ++k)
++            for (int to : {blocks_[k].next, blocks_[k].taken})
++                if (to >= 0) before[to].push_back(static_cast<int>(k));
++        std::vector<int> work;
++        for (std::size_t k = blocks_.size(); k-- > 0;) work.push_back(static_cast<int>(k));
++        std::vector<bool> waiting(blocks_.size(), true);
++        while (!work.empty()) {
++            const int k = work.back();
++            work.pop_back();
++            waiting[k] = false;
++            Block &b = blocks_[k];
++            Flags &f = b.*of;
++            std::set<int> wanted;
++            for (int to : {b.next, b.taken})
++                if (to >= 0) wanted.insert((blocks_[to].*of).wanted.begin(), (blocks_[to].*of).wanted.end());
++            if (f.sets >= 0) f.keep = wanted.erase(f.sets) != 0;
++            if (f.puts) wanted.erase(-1);
++            if (f.reads) wanted.insert(-1);
++            if (f.lands >= 0) {
++                f.land = wanted.erase(-1) != 0;
++                if (f.land) wanted.insert(f.lands);
++            }
++            if (wanted == f.wanted) continue;
++            f.wanted = std::move(wanted);
++            for (int from : before[k])
++                if (!waiting[from]) waiting[from] = true, work.push_back(from);
++        }
++    }
++
++    // ---- The text of a pair ----
++
++    static std::string vf_name(int reg) { return reg == kAcc ? "facc" : reg ? std::format("f{}", reg) : "v4u{0u, 0u, 0u, 0x3F800000u}"; }
++    static std::string vi_name(unsigned reg) { return reg ? std::format("i{}", reg) : "0u"; }
++    static std::string setting(const char *what, int who) { return std::format("{}{:04X}", what, who); }
++    bool operand(int reg) const { return x_.shadowed.count(reg) != 0; }
++
++    std::string set_vi(unsigned reg, const std::string &value) {
++        if (!reg) return {};
++        now_.vi |= 1u << reg;
++        return std::format("set_vi(i{}, {}); ", reg, value);
++    }
++    // `clean`: the value as an operand of the arithmetic, when that is known already.
++    std::string set_vf(int reg, unsigned dest, const std::string &value, const std::string &clean = {}) {
++        if (reg <= 0 || !dest) return {};
++        now_.vf |= std::uint64_t{1} << reg;
++        const auto put = [&](const std::string &to, const std::string &from) {
++            return dest == 15u ? std::format("{} = {}; ", to, from) : std::format("{0} = quick::merge<{1}u>({0}, {2}); ", to, dest, from);
++        };
++        std::string o = put(vf_name(reg), value);
++        if (operand(reg)) o += clean.empty() ? std::format("{} = vopaque(vclamp({})); ", shadow(reg), vf_name(reg)) : put(shadow(reg), clean);
++        return o;
++    }
++
++    std::string upper_text(const Block &b, std::string &post) {
++        if (b.up.kind == UpperOp::Clip) {
++            now_.clip = true;
++            post = "clip = ((clip << 6) | uc) & 0xFFFFFFu; ";
++            if (b.clip.keep) post += std::format("{} = clip; ", setting("c", b.clip.sets));
++            return std::format("const std::uint32_t uc = quick::clip_bits({}, vsplat({}[3])); ", vf_name(static_cast<int>(b.up.fs)), b.up.ft ? vf_name(static_cast<int>(b.up.ft)) : "(" + vf_name(0) + ")");
++        }
++        const Upper u = upper(b.hi, false, false, kFlagsLate, 0);
++        if (u.pre.empty()) return {};
++        std::string o = u.pre;
++        replace_all(o, "vqd(r.q)", "nq");
++        replace_all(o, "vopaque(vfix(vsplat(r.i)))", "ni");
++        replace_all(o, "vsplat(r.i)", "vsplat(im)");
++        for (int reg = 1; reg < 32; ++reg) {
++            replace_all(o, std::format("vftoi(vload(r.vf[{}]), ", reg), std::format("vftoi_clean(n{}, ", reg));
++            replace_all(o, std::format("vload(r.vf[{}])", reg), std::format("f{}", reg));
++            for (int i = 0; i < 4; ++i) replace_all(o, std::format("r.vf[{}].w[{}]", reg, i), std::format("f{}[{}]", reg, i));
++        }
++        replace_all(o, "vitof(", "vitofd(");
++        if (u.sets_flags) {
++            post += std::format("last = FlagPipeV::written<{}u>(uv); ", b.up.dest);
++            if (b.mac.keep) post += std::format("{} = last; ", setting("m", b.mac.sets));
++        }
++        post += set_vf(u.target, u.mask, "uv", u.normalized ? "uv" : "");
++        return o;
++    }
++
++    static std::string mac_seen(const Block &b, const std::string &mask) { return b.mac.reads ? std::format("quick::mac<15u>(mac, {})", mask) : std::format("(r.mac & {})", mask); }
++
++    // An instruction with integer registers only: as lower() has it, with the local ones.
++    std::string integers(const Block &b, std::string o) {
++        const bool branch = x_.lowers.at(b.in.pc).branch;
++        replace_all(o, "set_vi(r, 0, ", "drop_vi(");
++        replace_all(o, "r.vi[0]", "0u");
++        replace_all(o, "pendj = true; ", "");
++        for (int reg = 1; reg < 16; ++reg) {
++            const std::string set = std::format("set_vi(r, {}, ", reg);
++            if (o.find(set) != std::string::npos) now_.vi |= 1u << reg;
++            replace_all(o, set, std::format("set_vi(i{}, ", reg));
++            replace_all(o, std::format("r.vi[{}]", reg), branch && b.in.written == reg ? "bk" : std::format("i{}", reg));
++        }
++        return o;
++    }
++
++    std::string lower_text(const Block &b, std::string &late) {
++        const std::uint32_t w = b.lo, pc = b.in.pc;
++        const unsigned op = w >> 25, dest = (w >> 21) & 15u, it = (w >> 16) & 15u, is = (w >> 11) & 15u;
++        const int ft = static_cast<int>((w >> 16) & 31u), fs = static_cast<int>((w >> 11) & 31u);
++        const unsigned fsf = (w >> 21) & 3u, ftf = (w >> 23) & 3u;
++        const std::uint32_t imm11 = static_cast<std::uint32_t>(static_cast<std::int32_t>(w << 21) >> 21), imm12 = ((w >> 10) & 0x800u) | (w & 0x7FFu);
++        const std::string s = vi_name(is), t = vi_name(it), &code = x_.lowers.at(pc).code;
++        const auto part = [](int reg, unsigned lane) { return reg ? std::format("{}[{}]", vf_name(reg), lane) : std::string(lane == 3u ? "0x3F800000u" : "0u"); };
++        const auto load = [&](const std::string &index) { return set_vf(ft, dest, std::format("vload_ptr(qword(mem, {}))", index)); };
++        const auto place = [&] {
++            std::string declare, how = x_.store(pc, declare);
++            if (!declare.empty()) tables_.insert(declare);
++            return how;
++        };
++        const auto save = [&](const std::string &index) { return std::format("quick::put<{}u>({}{}), {}); ", dest, place(), index, vf_name(fs)); };
++        const auto quotient = [&](const std::string &how) {
++            now_.status = now_.q = true;
++            return (b.new_at_lower ? std::string("q = qn; nq = nqn; ") : std::string()) + how;
++        };
++        const auto number = [&](int reg, unsigned lane) { return operand(reg) ? std::format("n{}[{}]", reg, lane) : part(reg, lane); };
++        switch (lower_index(w)) {
++        case 0x30u: return set_vf(ft, dest, vf_name(fs), fs && operand(fs) ? shadow(fs) : "");
++        case 0x31u: return set_vf(ft, dest, std::format("vswz<1, 2, 3, 0>({})", vf_name(fs)), fs && operand(fs) ? std::format("vswz<1, 2, 3, 0>({})", shadow(fs)) : "");
++        case 0x34u: return load(s) + set_vi(is, s + " + 1u");
++        case 0x35u: return save(t) + set_vi(it, t + " + 1u");
++        case 0x36u: return set_vi(is, s + " - 1u") + load(s);
++        case 0x37u: return set_vi(it, t + " - 1u") + save(t);
++        case 0x38u: return quotient(std::format("quick::divide({}, {}, vsplat({}), status, qn, nqn); ", part(fs, fsf), part(ft, ftf), number(ft, ftf)));
++        case 0x39u: return quotient(std::format("qn = quick::root(status, {}); nqn = vqd(qn); ", part(ft, ftf)));
++        case 0x3Au: return quotient(std::format("qn = quick::inverse_root(status, {}, {}); nqn = vqd(qn); ", part(fs, fsf), part(ft, ftf)));
++        case 0x3Bu: return b.new_at_lower ? "q = qn; nq = nqn; " : "";
++        case 0x3Cu: return set_vi(it, part(fs, fsf));
++        case 0x3Du: return set_vf(ft, dest, std::format("vsplat(static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int16_t>({}))))", s));
++        case 0x40u: return "r.r = vu::rand_next(r.r); " + set_vf(ft, dest, "vsplat(r.r | fp::kOne)");
++        case 0x41u: return set_vf(ft, dest, "vsplat((r.r & 0x7FFFFFu) | fp::kOne)");
++        case 0x42u: return std::format("r.r = {} & 0x7FFFFFu; ", part(fs, fsf));
++        case 0x43u: return std::format("r.r = (r.r ^ {}) & 0x7FFFFFu; ", part(fs, fsf));
++        case 0x64u: return set_vf(ft, dest, "vsplat(r.p)");
++        case 0x6Cu:
++            // Not vkick_last, even when no arithmetic follows: results of the arithmetic before it are still in local variables, and the
++            // compiler may work them out behind the call.
++            late = std::format("if (packet.active()) vkick(daz.csr, packet); packet = {{{}, t, start_pc}}; ", s);
++            return {};
++        case 0x70u: case 0x71u: case 0x72u: case 0x73u: case 0x74u: case 0x75u: case 0x76u: case 0x78u: case 0x79u: case 0x7Au: case 0x7Cu: case 0x7Du: case 0x7Eu:
++            return (fs ? std::format("vstore({}, {}); ", raw(fs), vf_name(fs)) : std::string()) + code;
++        default: break;
++        }
++        switch (op) {
++        case 0x00u: return load(std::format("{} + {}u", s, imm11));
++        case 0x01u: return save(std::format("{} + {}u", t, imm11));
++        case 0x10u: return set_vi(1, std::format("(seen & 0xFFFFFFu) == {}u ? 1u : 0u", w & 0xFFFFFFu));
++        case 0x11u: now_.clip = true; return std::format("clip = {0}u; seen = {0}u; ", w & 0xFFFFFFu);
++        case 0x12u: return set_vi(1, std::format("(seen & {}u) ? 1u : 0u", w & 0xFFFFFFu));
++        case 0x13u: return set_vi(1, std::format("((seen | {}u) & 0xFFFFFFu) == 0xFFFFFFu ? 1u : 0u", w & 0xFFFFFFu));
++        case 0x16u:
++            if (!b.mac.reads) return set_vi(it, std::format("r.status & {}u", imm12));
++            return std::format("{{ const std::uint32_t um = {}; {}}} ", mac_seen(b, "0xFFu"), set_vi(it, std::format("(((um & 0xFu) ? 1u : 0u) | ((um & 0xF0u) ? 2u : 0u)) & {}u", imm12)));
++        case 0x18u: return set_vi(it, std::format("{} == {} ? 1u : 0u", mac_seen(b, "0xFFFFu"), s));
++        case 0x1Au: return set_vi(it, mac_seen(b, s));
++        case 0x1Bu: return set_vi(it, std::format("{} | {}", mac_seen(b, "0xFFFFu"), s));
++        case 0x1Cu: return set_vi(it, "seen & 0xFFFu");
++        default: break;
++        }
++        std::string o = integers(b, code);
++        if (o.find("store_at(") != std::string::npos) replace_all(o, "store_at(", place());
++        return o;
++    }
++
++    void write(Block &b) {
++        now_ = {};
++        if (b.way == kLeaves) return;
++        std::string post, late, &o = b.text;
++        o = b.cycles == 1 ? "++t; " : std::format("t += {}u; ", b.cycles);
++        if (b.mac.land) o += std::format("mac = {}; ", setting("m", b.mac.lands));
++        if (b.clip.land) o += std::format("seen = {}; ", setting("c", b.clip.lands));
++        if (b.new_before) o += "q = qn; nq = nqn; ";
++        o += upper_text(b, post);
++        if (has_lower(b.in.pc)) {
++            // the value of an integer register from before a run of pairs that write it, for a branch behind them
++            const int written = x_.def.at(b.in.pc);
++            if (written > 0 && written != b.in.written) o += std::format("bk = i{}; ", written);
++            o += lower_text(b, late);
++        } else {
++            now_.i = true;
++            o += std::format("im = vu::loi(code, {}); ni = vopaque(vclamp(vsplat(im))); ", x_.addr(b.in.pc));
++        }
++        o += post + late;
++        b.written = now_;
++    }
++
++    // What may have been written on some way through a pair, in whatever state: `all_`.
++    void gather() {
++        std::vector<Written> on(blocks_.size());
++        std::vector<int> work{0};
++        std::vector<bool> been(blocks_.size(), false);
++        been[0] = true;
++        while (!work.empty()) {
++            const int k = work.back();
++            work.pop_back();
++            Written w = on[k];
++            w.add(blocks_[k].written);
++            for (int to : {blocks_[k].next, blocks_[k].taken}) {
++                if (to < 0) continue;
++                const bool more = on[to].add(w);
++                if (more || !been[to]) been[to] = true, work.push_back(to);
++            }
++        }
++        for (std::size_t k = 0; k < blocks_.size(); ++k) {
++            Written &w = all_[blocks_[k].in.pc];
++            w.add(on[k]);
++            w.add(blocks_[k].written);
++            ever_.add(blocks_[k].written);
++        }
++    }
++
++    std::string registers(const Written &w) const {
++        std::string o;
++        for (int reg = 1; reg <= kAcc; ++reg)
++            if (w.vf >> reg & 1u) o += std::format("vstore({}, {}); ", raw(reg), vf_name(reg));
++        for (unsigned reg = 1; reg < 16; ++reg)
++            if (w.vi >> reg & 1u) o += std::format("r.vi[{0}] = i{0}; ", reg);
++        if (w.i) o += "r.i = im; ";
++        if (w.clip) o += "r.clip = clip; ";
++        return o;
++    }
++
++    void way_out(Block &b) {
++        if (b.way == kGoesOn) return;
++        const Written &w = all_.at(b.in.pc);
++        const State &s = b.out;
++        std::string &o = b.leaves;
++        o = registers(w);
++        if (w.q) o += s.quotient ? "r.q = qn; " : "r.q = q; ";
++        if (s.flagged) o += "quick::leave_flags(r, status, last); ";
++        else if (w.status) o += "r.status = status; ";
++        if (b.way == kEnds) {
++            const std::string after = x_.addr((b.in.pc + 8u) & kEnd);
++            std::string to = after;
++            if (b.in.branch >= 0) {
++                const std::uint32_t from = static_cast<std::uint32_t>(b.in.branch);
++                const Lower &before = x_.lowers.at(from);
++                if (before.jump) to = "jpc";
++                else to = ps2::vu::is_unconditional(word(x_.p.code, from)) ? x_.addr(before.target & kEnd) : std::format("pend ? {} : {}", x_.addr(before.target & kEnd), after);
++            }
++            o += std::format("if (packet.active()) vkick_last(daz, packet); r.tpc = {}; return;", to);
++            return;
++        }
++        if (s.q_left > 1) o += std::format("start.q_wait = {}u; ", s.q_left);
++        if (s.p_left > 1) o += std::format("start.p_wait = {}u; ", s.p_left);
++        o += "start.cycle = t; ";
++        if (b.way != kFallsOut) {
++            const auto &waits = x_.plan.exits[b.in.pc >> 3];
++            if (!waits.empty()) {
++                const ps2::vu::PipeState &left = waits[b.in.st < waits.size() ? b.in.st : 0];
++                std::string list;
++                unsigned count = 0;
++                for (unsigned reg = 0; reg < ps2::vu::kPipeQ; ++reg)
++                    if (left[reg]) list += std::format(", {}, {}", reg, static_cast<unsigned>(left[reg])), ++count;
++                const auto [at, added] = waits_.emplace(std::format("{}{}", count, list), waits_.size());
++                o += std::format("start.pending = w{}; ", at->second);
++            }
++        }
++        o += std::format("hop = {}; return;", b.way == kJumps ? "jpc" : x_.addr(b.way == kLeaves ? b.in.pc : (b.in.pc + 8u) & kEnd));
++    }
++
++    // Pairs in states that make no difference to what is done from there on become one.
++    void join() {
++        std::vector<int> kind(blocks_.size());
++        std::size_t kinds = 0;
++        {
++            std::map<std::tuple<std::uint32_t, std::string, std::string, bool>, int> known;
++            for (std::size_t k = 0; k < blocks_.size(); ++k) {
++                const Block &b = blocks_[k];
++                kind[k] = known.emplace(std::tuple{b.in.pc, b.text, b.leaves, b.in.branch >= 0}, static_cast<int>(known.size())).first->second;
++            }
++            kinds = known.size();
++        }
++        for (;;) {
++            std::map<std::tuple<int, int, int>, int> known;
++            std::vector<int> finer(blocks_.size());
++            const auto of = [&](int to) { return to < 0 ? -1 : kind[to]; };
++            for (std::size_t k = 0; k < blocks_.size(); ++k)
++                finer[k] = known.emplace(std::tuple{kind[k], of(blocks_[k].next), of(blocks_[k].taken)}, static_cast<int>(known.size())).first->second;
++            const bool done = known.size() == kinds;
++            kinds = known.size();
++            kind = std::move(finer);
++            if (done) break;
++        }
++        std::vector<int> first(kinds, -1);
++        for (std::size_t k = 0; k < blocks_.size(); ++k) {
++            if (first[kind[k]] < 0) first[kind[k]] = static_cast<int>(k);
++            blocks_[k].same = first[kind[k]];
++        }
++        kept_ = kinds;
++    }
++
++    std::string text(const std::string &name) const {
++        const auto go = [&](int to) { return to < 0 ? -1 : blocks_[to].same; };
++        // the order in the text: a block, then the one it runs into; the others when nothing is left to run into
++        std::vector<int> order;
++        std::vector<bool> placed(blocks_.size(), false), aimed(blocks_.size(), false);
++        std::vector<int> open{go(0)};
++        while (!open.empty()) {
++            int k = open.back();
++            open.pop_back();
++            while (k >= 0 && !placed[k]) {
++                placed[k] = true;
++                order.push_back(k);
++                const int next = go(blocks_[k].next), taken = go(blocks_[k].taken);
++                if (next >= 0 && taken >= 0) open.push_back(taken);
++                k = next >= 0 ? next : taken;
++            }
++        }
++        const std::string count = "if (!(++steps & 255u) && (steps >= 1000000u || vu::g_stop->load(std::memory_order_relaxed))) goto give_up; ";
++        std::vector<std::string> lines;
++        bool counts = false;
++        for (std::size_t n = 0; n < order.size(); ++n) {
++            const Block &b = blocks_[order[n]];
++            const int behind = n + 1 < order.size() ? order[n + 1] : -1, next = go(b.next), taken = go(b.taken);
++            std::string o = b.text.empty() ? std::string() : std::format("{{ {}}}", b.text);
++            const auto jump = [&](int to) {
++                aimed[to] = true;
++                return std::format("goto Q{};", to);
++            };
++            if (taken >= 0) {
++                const std::string round = x_.back(b.in.pc) ? count : std::string();
++                counts = counts || !round.empty();
++                if (next >= 0 || b.way != kGoesOn) o += std::format("\n    if (pend) {{ {}{} }}", round, jump(taken));
++                else if (taken != behind) o += "\n    " + round + jump(taken);
++                else if (!round.empty()) o += "\n    " + round;
++            }
++            if (b.way != kGoesOn) {
++                o += "\n    " + b.leaves;
++            } else if (next >= 0) {
++                const std::string round = x_.wraps(b.in.pc) ? count : std::string();
++                counts = counts || !round.empty();
++                if (next != behind) o += "\n    " + round + jump(next);
++                else if (!round.empty()) o += "\n    " + round;
++            }
++            lines.push_back(std::move(o));
++        }
++        std::string body;
++        for (std::size_t n = 0; n < order.size(); ++n)
++            body += (aimed[order[n]] ? std::format("Q{}: ", order[n]) : std::string("    ")) + lines[n] + std::format("  // {:04X}\n", blocks_[order[n]].in.pc);
++        if (counts) body += std::format("give_up:\n    vu::abort_kick(packet);\n    {}vu::give_up(1, {}, steps);\n    return;\n", registers(ever_), x_.addr(x_.p.entry & kEnd));
++        // the names in it
++        std::set<std::string> used;
++        for (std::size_t at = 0; at < body.size();) {
++            const auto letter = [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; };
++            if (!letter(body[at])) {
++                ++at;
++                continue;
++            }
++            std::size_t end = at;
++            while (end < body.size() && letter(body[end])) ++end;
++            used.insert(body.substr(at, end - at));
++            at = end;
++        }
++        std::string o = std::format("PS2_VU_BODY void {}(Vu0Regs &r, std::uint8_t *mem, VuDaz &daz, std::uint32_t &hop, vu::Entry * __restrict start_p) {{\n", name);
++        o += "    (void)mem;\n    (void)daz;\n    (void)hop;\n    auto &start = *start_p;\n    [[maybe_unused]] auto &packet = start.packet;\n    [[maybe_unused]] const std::uint32_t start_pc = start.pc;\n";
++        o += std::format("    [[maybe_unused]] const std::uint32_t sh = (start_pc - {}u) & {}u;\n", x_.p.entry & kEnd, kEnd);
++        if (used.count("code")) o += "    const std::uint8_t *const code = start.code;\n";
++        for (const std::string &t : tables_) o += "    " + t + "\n";
++        for (const auto &[list, id] : waits_)
++            if (used.count(std::format("w{}", id))) o += std::format("    static constexpr std::uint8_t w{}[] = {{{}}};\n", id, list);
++        for (int reg = 1; reg <= kAcc; ++reg) {
++            const bool clean = operand(reg) && used.count(shadow(reg));
++            if (clean || used.count(vf_name(reg))) o += std::format("    v4u {} = vload({});\n", vf_name(reg), raw(reg));
++            if (clean) o += std::format("    v4u {} = vopaque(vclamp({}));\n", shadow(reg), vf_name(reg));
++        }
++        for (unsigned reg = 1; reg < 16; ++reg)
++            if (used.count(vi_name(reg))) o += std::format("    std::uint16_t i{0} = r.vi[{0}];\n", reg);
++        const auto declare = [&](const char *what, const char *line) {
++            if (used.count(what)) o += std::format("    {}\n", line);
++        };
++        o += "    std::uint32_t t = start.cycle;\n";
++        if (used.count("q") || used.count("nq")) o += "    std::uint32_t q = r.q, qn = 0;\n    v4u nq = vqd(q), nqn = nq;\n";
++        if (used.count("im") || used.count("ni")) o += "    std::uint32_t im = r.i;\n    v4u ni = vopaque(vclamp(vsplat(im)));\n";
++        declare("status", "std::uint32_t status = r.status;");
++        declare("clip", "std::uint32_t clip = r.clip;");
++        declare("last", "v4u last{};");
++        declare("bk", "std::uint16_t bk = 0;");
++        declare("jpc", "std::uint32_t jpc = 0;");
++        declare("pend", "bool pend = false;");
++        if (counts) o += "    std::uint32_t steps = 0;\n";
++        declare("mac", "v4u mac{};");
++        declare("seen", "std::uint32_t seen = r.clip;");
++        for (std::uint32_t pc : x_.pcs) {
++            const std::string m = setting("m", static_cast<int>(pc)), c = setting("c", static_cast<int>(pc));
++            if (used.count(m)) o += std::format("    v4u {}{{}};\n", m);
++            if (used.count(c)) o += std::format("    std::uint32_t {} = 0;\n", c);
++        }
++        return o + body + "}\n\n";
++    }
++
++    const Facts x_;
++    std::set<std::uint32_t> in_;
++    std::map<std::uint32_t, bool> mac_ahead_, clip_ahead_;
++    std::map<State, int> ids_;
++    std::vector<Block> blocks_;
++    std::map<std::uint32_t, Written> all_;               // by pair
++    Written now_, ever_;                                 // by the pair whose text is being made, by any
++    std::set<std::string> tables_;                       // what the stores have declared
++    std::map<std::string, std::size_t> waits_;           // the lists of waits handed on, and their numbers
++    std::size_t kept_ = 0;
++};
+diff --git a/recomp/vurecomp_gen.cpp b/recomp/vurecomp_gen.cpp
+index 569e9e3..7d3ff9a 100644
+--- a/recomp/vurecomp_gen.cpp
++++ b/recomp/vurecomp_gen.cpp
+@@ -11,6 +11,7 @@
+ #include <filesystem>
+ #include <format>
+ #include <fstream>
++#include <functional>
+ #include <map>
+ #include <set>
+ #include <tuple>
+@@ -101,34 +102,35 @@ std::string lane_mask(unsigned d) {
+ // (generate()): with it false the sticky bits are left out, as they are already set.
+ enum FlagMode { kFlagsEager, kFlagsLate, kFlagsEnd };
+ 
+-// Clip-site emission level (Phase 2 M2.3, generate()): 2 = full (compute + r.clip + ring push), 1 = live-out only
+-// (compute + r.clip, no ring push: no reader in this program can select the slot), 0 = dead (emit nothing).
+-Upper upper(std::uint32_t hi, bool flags_live, bool exact = false, FlagMode mode = kFlagsEager, int clip_level = 2) {
+-    Upper u;
+-    const bool late_flags = mode != kFlagsEager;
+-    const auto set_flags = [&](const std::string &value, unsigned d) {
+-        // a dead site: only the sticky bits (the eager form, the reference of the tests, keeps the MAC and the low status bits)
+-        if (!flags_live)
+-            return late_flags ? std::format("fl.stick<{}u, kSticky>({}); ", d, value)
+-                              : std::format("{{ const std::uint32_t sm = r.mac, ss = r.status; flags(r, {}, {}u); r.mac = sm; r.status = (r.status & ~0xFu) | (ss & 0xFu); }} ", value, d);
+-        if (mode == kFlagsEnd) return std::format("fl.push_last<{}u, kSticky>({}); ", d, value);
+-        return late_flags ? std::format("fl.push<{}u, kSticky>({}); ", d, value) : std::format("flags(r, {}, {}u); fl.set_mac(r.mac, r.status); ", value, d);
+-    };
+-    // the flags of a site are written when it is live, and when it is dead its sticky bits (set_flags)
+-    const bool flags_out = true;
+-    const unsigned dest = (hi >> 21) & 15u, ft = (hi >> 16) & 31u, fs = (hi >> 11) & 31u, fd = (hi >> 6) & 31u, bc = hi & 3u;
+-    const unsigned funct = hi & 63u;
++// What an upper instruction does.
++struct UpperOp {
+     enum Kind { Nop, Add, Sub, Madd, Msub, Max, Min, Mul, Abs, Ftoi, Itof, Clip, Opmula, Opmsub } kind = Nop;
+-    enum Src { Vec, Bc, Q, I } src = Vec;
+-    int target = -1;
++    enum Src { Vec, Bc, Q, I } src = Vec;  // the second operand: a register, one lane of a register, Q or I
++    int target = -1;                       // the register written (kAcc: the accumulator), -1: none
+     bool flags = false;
+     int frac = 0;
++    unsigned dest = 0, ft = 0, fs = 0, bc = 0;
++
++    bool outer() const { return kind == Opmula || kind == Opmsub; }  // the cross product
++    bool arithmetic() const { return kind == Add || kind == Sub || kind == Mul || kind == Madd || kind == Msub || outer(); }
++    bool reads_acc() const { return kind == Madd || kind == Msub || kind == Opmsub; }
++};
++UpperOp decode_upper_op(std::uint32_t hi) {
++    using enum UpperOp::Kind;
++    using enum UpperOp::Src;
++    UpperOp op;
++    const unsigned ft = (hi >> 16) & 31u, fd = (hi >> 6) & 31u, funct = hi & 63u;
++    op.dest = (hi >> 21) & 15u;
++    op.ft = ft;
++    op.fs = (hi >> 11) & 31u;
++    op.bc = hi & 3u;
++    int &frac = op.frac;
+     static const int kFrac[4] = {0, 4, 12, 15};
+-    const auto set = [&](Kind k, Src s, int t, bool f) {
+-        kind = k;
+-        src = s;
+-        target = t;
+-        flags = f;
++    const auto set = [&](UpperOp::Kind k, UpperOp::Src s, int t, bool f) {
++        op.kind = k;
++        op.src = s;
++        op.target = t;
++        op.flags = f;
+     };
+     if (funct < 0x3C) {
+         switch (funct) {
+@@ -192,6 +194,33 @@ Upper upper(std::uint32_t hi, bool flags_live, bool exact = false, FlagMode mode
+         default: break;
+         }
+     }
++    if (op.outer()) op.dest = 0xE;
++    return op;
++}
++
++// Clip-site emission level (Phase 2 M2.3, generate()): 2 = full (compute + r.clip + ring push), 1 = live-out only
++// (compute + r.clip, no ring push: no reader in this program can select the slot), 0 = dead (emit nothing).
++Upper upper(std::uint32_t hi, bool flags_live, bool exact = false, FlagMode mode = kFlagsEager, int clip_level = 2) {
++    Upper u;
++    const bool late_flags = mode != kFlagsEager;
++    const auto set_flags = [&](const std::string &value, unsigned d) {
++        // a dead site: only the sticky bits (the eager form, the reference of the tests, keeps the MAC and the low status bits)
++        if (!flags_live)
++            return late_flags ? std::format("fl.stick<{}u, kSticky>({}); ", d, value)
++                              : std::format("{{ const std::uint32_t sm = r.mac, ss = r.status; flags(r, {}, {}u); r.mac = sm; r.status = (r.status & ~0xFu) | (ss & 0xFu); }} ", value, d);
++        if (mode == kFlagsEnd) return std::format("fl.push_last<{}u, kSticky>({}); ", d, value);
++        return late_flags ? std::format("fl.push<{}u, kSticky>({}); ", d, value) : std::format("flags(r, {}, {}u); fl.set_mac(r.mac, r.status); ", value, d);
++    };
++    // the flags of a site are written when it is live, and when it is dead its sticky bits (set_flags)
++    const bool flags_out = true;
++    using enum UpperOp::Kind;
++    using enum UpperOp::Src;
++    const UpperOp op = decode_upper_op(hi);
++    const unsigned dest = op.dest, ft = op.ft, fs = op.fs, bc = op.bc;
++    const UpperOp::Kind kind = op.kind;
++    const UpperOp::Src src = op.src;
++    const int target = op.target, frac = op.frac;
++    const bool flags = op.flags;
+     if (kind == Nop) return u;
+     if (kind == Clip) {
+         if (clip_level == 0) return u;
+@@ -199,8 +228,7 @@ Upper upper(std::uint32_t hi, bool flags_live, bool exact = false, FlagMode mode
+         u.post = clip_level == 1 ? "r.clip = uclip; " : "r.clip = uclip; fl.set_clip(uclip, fl.t); ";
+         return u;
+     }
+-    unsigned d = dest;
+-    if (kind == Opmula || kind == Opmsub) d = 0xE;
++    const unsigned d = dest;
+     if ((d == 0 && !(exact && flags)) || (target == 0 && !(flags && flags_out))) return u;
+     const auto b = [&](int i) -> std::string {
+         switch (src) {
+@@ -842,6 +870,9 @@ bool vu0_static_calls(const Program &p, Program &out, std::vector<std::uint32_t>
+     return true;
+ }
+ 
++#include "vu0_quick.hpp"
++#include "vu1_quick.hpp"
++
+ std::string generate(const Program &p0, std::string &name, const std::vector<Program> *peers = nullptr) {
+     name.clear();
+     const std::uint32_t kMask = p0.unit == 0 ? 4095u : 16383u;
+@@ -1576,6 +1607,17 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
+         }
+         finish_run();
+     }
++    // How the store of a pair gets to its quadword, up to the index; `declare`: the notes on its group (`notes`), when it checks for one.
++    const auto store_place = [&](std::uint32_t pc, const std::string &notes, const char *now, std::string &declare) -> std::string {
++        const char *const mxcsr = lazy ? "&daz" : "nullptr";
++        if (covered.count(pc)) return "qword(mem, ";
++        const auto group = store_groups.find(pc);
++        if (group == store_groups.end()) return std::format("store_qword(mem, packet, {}, {}, ", now, mxcsr);
++        std::string list;
++        for (const auto &n : group->second.notes) list += std::format("{{{}, {}, {}}}, ", n.offset, n.cycles, n.lanes);
++        declare = std::format("static constexpr vu::StoreNote {}[] = {{{}{{0, 0, 0}}}};", notes, list);
++        return std::format("store_group<{}, {}, {}u>(mem, packet, {}, {}, {}, ", group->second.low, group->second.high, group->second.notes.back().cycles, now, mxcsr, notes);
++    };
+     std::set<std::uint32_t> split_slot;
+     for (std::uint32_t pc : pcs) {
+         const bool has_e = (word(p.code, pc + 4) & 0x40000000u) != 0u;
+@@ -1583,6 +1625,12 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
+         const std::uint32_t slot = (pc + 8u) & kMask;
+         if (in.count(slot) && (targets.count(slot) || slot == (p.entry & kMask))) split_slot.insert(slot);
+     }
++    const auto q_kind = [&](std::uint32_t pc) {
++        // the interpreter knows the program as it is, without copies
++        const auto from = origin.find(pc);
++        return copied ? ps2::vu::q_read_kind(p0.code.data(), kMask, own_pcs, p0.entry, from == origin.end() ? pc : from->second)
++                      : ps2::vu::q_read_kind(p.code.data(), kMask, pcs, p.entry, pc);
++    };
+     for (std::uint32_t pc : pcs) {
+         const std::uint32_t lo = word(p.code, pc), hi = word(p.code, pc + 4);
+         bool out_live = false;
+@@ -1629,16 +1677,9 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
+             }
+             body += ucode;
+             if (moved) {
+-                const char *const mxcsr = lazy ? "&daz" : "nullptr";
+-                std::string how = std::format("store_qword(mem, packet, fl.t, {}, ", mxcsr);
+-                if (covered.count(pc)) {
+-                    how = "qword(mem, ";
+-                } else if (const auto group = store_groups.find(pc); group != store_groups.end()) {
+-                    std::string notes;
+-                    for (const auto &n : group->second.notes) notes += std::format("{{{}, {}, {}}}, ", n.offset, n.cycles, n.lanes);
+-                    body += std::format("static constexpr vu::StoreNote run[] = {{{}{{0, 0, 0}}}}; ", notes);
+-                    how = std::format("store_group<{}, {}, {}u>(mem, packet, fl.t, {}, run, ", group->second.low, group->second.high, group->second.notes.back().cycles, mxcsr);
+-                }
++                std::string declare;
++                const std::string how = store_place(pc, "run", "fl.t", declare);
++                if (!declare.empty()) body += declare + " ";
+                 replace_all(lcode, "store_at(", how);
+             }
+             if (lazy && !(hi & 0x80000000u) && lcode.find("vu::div(r, ") != std::string::npos) {
+@@ -1696,10 +1737,7 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
+         // an instruction that reads Q brings the quotient up to date first, on both ways into a split slot
+         std::string qread;
+         if (!hop_here && any_q && ps2::vu::reads_q(hi)) {
+-            // the interpreter knows the program as it is, without copies
+-            const auto from = origin.find(pc);
+-            const ps2::vu::QRead kind = copied ? ps2::vu::q_read_kind(p0.code.data(), kMask, own_pcs, p0.entry, from == origin.end() ? pc : from->second)
+-                                               : ps2::vu::q_read_kind(p.code.data(), kMask, pcs, p.entry, pc);
++            const ps2::vu::QRead kind = q_kind(pc);
+             if (kind == ps2::vu::kQNew) qread = "fl.flush_q(r); ";
+             else if (kind == ps2::vu::kQDynamic) qread = "fl.sync_q(r); ";
+         }
+@@ -1838,8 +1876,14 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
+         replace_all(o, "qword(mem,", "qword<255u>(mem,");
+         replace_all(o, "vu::interpret(1,", "vu::interpret(0,");
+     }
+-    // Keep VI state in the register file for VU0 early-stop/budget exits.
+-    if (p.unit == 0) return o;
++    if (p.unit == 0) {
++        // The function the table calls: the quick form where there is one (vu0_quick.hpp), and the one made here, which it goes back to.
++        const std::string quick = dyn || !poll_back.empty() || !status_kept || counted ? std::string()
++                                                                                       : QuickVu0(p, pcs, lowers, live_in, def, plan, q_kind).make(name + "_q");
++        if (quick.empty()) return o;  // (VI state stays in the register file for VU0 early-stop/budget exits)
++        o.replace(0, head.size(), std::format("static __attribute__((noinline)) void {}_f(Vu0Regs &r, std::uint8_t *mem) {{\n", name));
++        return quick + o + std::format("void {0}(Vu0Regs &r, std::uint8_t *mem) {{ quick::run<{0}_q, {0}_f>(r, mem); }}\n\n", name);
++    }
+     if (!lazy) {
+         // no float arithmetic (see `lazy` above): every operand and every result goes through the whole vfix
+         for (const auto &[from, to] : std::initializer_list<std::pair<const char *, const char *>>{
+@@ -1869,8 +1913,17 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
+     if (sticky_split)
+         o += std::format("static __attribute__((noinline, cold)) void {0}_c(Vu0Regs &r, std::uint8_t *mem, VuDaz &daz, std::uint32_t &hop, vu::Entry * __restrict start_p{1}) {{ {0}_b<true>({2}); }}\n", name,
+                          hop_param, args);
+-    const std::string run = !sticky_split ? std::format("{}_b({});", name, args)
+-                                          : std::format("if ((r.status & 0xC0u) == 0xC0u) {0}_b<false>({1});\n        else {0}_c({1});", name, args);
++    // The quick form (vu1_quick.hpp) runs in place of the copy without the sticky work, unless a quotient or an EFU result of the program
++    // before is still on its way.
++    std::string quick;
++    if (sticky_split && !pipe_hop && !std::getenv("PS2_VU_NO_QUICK"))
++        quick = QuickVu1({p, pcs, lowers, def, shadowed, plan, q_kind, hops_interp, back, wrap_back, addr,
++                          [&](std::uint32_t pc, std::string &declare) { return store_place(pc, std::format("run_{:04X}", pc), "t", declare); }})
++                    .make(name + "_q");
++    if (!quick.empty()) o += quick;
++    const std::string run = !sticky_split  ? std::format("{}_b({});", name, args)
++                            : quick.empty() ? std::format("if ((r.status & 0xC0u) == 0xC0u) {0}_b<false>({1});\n        else {0}_c({1});", name, args)
++                                            : std::format("if ((r.status & 0xC0u) == 0xC0u && !(start_p->q_wait | start_p->p_wait)) {0}_q(r, mem, daz, hop, start_p);\n        else {0}_c({1});", name, args);
+     const std::string pipe_decl = pipe_hop ? "    FlagPipe hop_pipe;\n" : "";
+     const std::string hop_call = pipe_hop ? "vu::interpret_pipe(1, hop, &hop_pipe)" : "vu::interpret(1, hop)";
+     o += std::format("void {0}(Vu0Regs &r, std::uint8_t *mem) {{\n    vu::Entry *start_p = vu::g_entry;\n    std::uint32_t hop = kNoHop;\n{2}    {1}\n    if (hop != kNoHop) {3};\n}}\n\n", name,
+@@ -1904,7 +1957,8 @@ namespace ps2::vurecomp {
+ // 33: the EFU uses integer arithmetic and can run under the body's rounding mode.
+ // 34: the processor rounds toward zero and flushes tiny results, so no result is cleaned any more; Q stays in a vector register.
+ // 35: a VU0 program that calls its own subroutines by address is compiled with a copy of the subroutine for every call.
+-const char *const kGeneratorVersion = "vurecomp 35";
++// 36: programs whose flags nobody reads run as quick copies without the flag work (vu0_quick.hpp, vu1_quick.hpp).
++const char *const kGeneratorVersion = "vurecomp 36";
+ 
+ // The key a program is built and found under, worked out from its code: VU0 keeps program_key (the address counts), VU1 has program_key_moved
+ // (the same code at any address is one program). A recording of the old kind (VU1, its name holds a key that counted the address) is a
+diff --git a/runtime/include/ps2/fpu.hpp b/runtime/include/ps2/fpu.hpp
+index 82a7e2e..d3efe59 100644
+--- a/runtime/include/ps2/fpu.hpp
++++ b/runtime/include/ps2/fpu.hpp
+@@ -5,6 +5,10 @@
+ #include <cstdint>
+ #include <utility>
+ 
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
++
+ namespace ps2::fp {
+ 
+ inline constexpr std::uint32_t kSign = 0x80000000u;
+@@ -503,6 +507,115 @@ inline std::uint32_t rsqrt_fast(std::uint32_t &fcr, std::uint32_t a, std::uint32
+     return settle_quotient(host(a) / std::sqrt(host(b)));
+ }
+ 
++// ---- Runs of float instructions
++// For a game that never reads the arithmetic flags of FCR31 (recomp/codegen.cpp looks at the whole program), the translation writes the float
++// instructions of a straight piece of code as one run: the results go into local variables, every operation that the host's own arithmetic
++// cannot do is noted in `bad`, and one test at the end of the run decides. When it finds something, the run is worked out again with the
++// model above, from the same operands, and only then the registers are written.
++// Why: in an emulator of an AArch64 processor every conditional branch ends a translated block. Measured in Eden on an i7-7700 (a run of 16
++// that hand their results on): an add cost 78 cycles with a test of its own and costs 28 this way, a multiply 47 and 23.
++namespace run {
++
++// The model without its flags, out of line: the second pass of a run
++inline __attribute__((noinline, cold)) std::uint32_t slow_add(std::uint32_t a, std::uint32_t b) { std::uint32_t none = 0; return plain::add(none, a, b); }
++inline __attribute__((noinline, cold)) std::uint32_t slow_mul(std::uint32_t a, std::uint32_t b) { std::uint32_t none = 0; return plain::mul(none, a, b); }
++inline __attribute__((noinline, cold)) std::uint32_t slow_madd(std::uint32_t acc, std::uint32_t a, std::uint32_t b) { std::uint32_t none = 0; return plain::madd(none, acc, a, b); }
++inline __attribute__((noinline, cold)) std::uint32_t slow_div(std::uint32_t a, std::uint32_t b) { std::uint32_t none = 0; return ee::div(none, a, b); }
++inline __attribute__((noinline, cold)) std::uint32_t slow_sqrt(std::uint32_t x) { std::uint32_t none = 0; return ee::sqrt(none, x); }
++inline __attribute__((noinline)) std::uint32_t rsqrt(std::uint32_t a, std::uint32_t b) { std::uint32_t none = 0; return ee::rsqrt(none, a, b); }
++inline std::uint32_t slow_sub(std::uint32_t a, std::uint32_t b) { return slow_add(a, b ^ kSign); }
++
++#if defined(__aarch64__) && !defined(PS2_EE_FPU_MODEL)
++// The Switch. FPCR on the emulation thread is FZ and round toward zero (thread_tune, system.cpp), which is what the console's adder and
++// multiplier do but for two things that are done by hand here. A number with the exponent 255 among the operands gives an infinity or a NaN,
++// and an overflow the largest float: all of them have an exponent of 254 or 255, which is what `bad` collects (bit 31).
++// tests/float_run.cpp compares every one of these with the model.
++#define PS2_EE_FPU_RUNS 1
++#define PS2_RUN_INLINE inline __attribute__((always_inline))
++// The compiler must not work anything out itself (it rounds to nearest, and takes x * 1 for x even when x is a denormal).
++PS2_RUN_INLINE float32_t reg(std::uint32_t x) {
++    float32_t v = std::bit_cast<float32_t>(x);
++    __asm__("" : "+w"(v));
++    return v;
++}
++PS2_RUN_INLINE std::uint32_t bits(float32_t v) { return std::bit_cast<std::uint32_t>(v); }
++PS2_RUN_INLINE std::uint32_t too_big(std::uint32_t x) { return (x & kAbs) + 0x00FFF000u; }  // bit 31: an exponent of 254 or 255
++PS2_RUN_INLINE bool failed(std::uint32_t bad) { return __builtin_expect(static_cast<std::int32_t>(bad) < 0, 0); }
++
++// The console's adder keeps one bit below the last place of the larger operand: of the smaller one the bits from 2^(difference of the
++// exponents - 1) up take part, and none from a difference of 25. That shows when the two are subtracted; `Same`: they have the same sign.
++template <bool Same = false> PS2_RUN_INLINE std::uint32_t add(std::uint32_t a, std::uint32_t b, std::uint32_t &bad) {
++    if constexpr (Same) {
++        const std::uint32_t r = bits(reg(a) + reg(b));
++        bad |= too_big(r);
++        return r;
++    }
++    const std::int32_t below = static_cast<std::int32_t>((a & kAbs) - (b & kAbs));
++    const std::uint32_t x = (a ^ b) & static_cast<std::uint32_t>(below >> 31), big = a ^ x, small = b ^ x;
++    const std::uint32_t diff = exponent(big) - exponent(small);
++    const std::uint32_t kept = static_cast<std::uint32_t>(static_cast<std::int32_t>(~0u << (diff & 31u)) >> 1) & static_cast<std::uint32_t>(static_cast<std::int32_t>(diff - 25u) >> 31);
++    return add<true>(big, small & kept, bad);
++}
++PS2_RUN_INLINE std::uint32_t sub(std::uint32_t a, std::uint32_t b, std::uint32_t &bad) { return add(a, b ^ kSign, bad); }
++// The console's multiplier gives one unit less when bit 1 of the second significand is set and the product is exact. With that bit set, only a
++// first operand that is a power of two (then always) or one and a half times one (then sometimes: left to the model) gives an exact product.
++// `Even`: the second operand has bit 1 clear, or the first one has any of its low 22 bits set.
++template <bool Even = false> PS2_RUN_INLINE std::uint32_t mul(std::uint32_t a, std::uint32_t b, std::uint32_t &bad) {
++    const std::uint32_t r = bits(reg(a) * reg(b)), size = r & kAbs;
++    bad |= size + 0x00FFF000u;
++    if constexpr (Even) return r;
++    const std::uint32_t less = ((a & 0x3FFFFFu) - 1u) & (b << 30) & (size + 0x7FFFFFFFu);  // bit 31: all of that, and the product is not 0
++    bad |= less & (a << 9);
++    return r - (less >> 31);
++}
++// `Same`: the product has the sign of the accumulator
++template <bool Same = false, bool Even = false> PS2_RUN_INLINE std::uint32_t madd(std::uint32_t acc, std::uint32_t a, std::uint32_t b, std::uint32_t &bad) {
++    return add<Same>(acc, mul<Even>(a, b, bad), bad);
++}
++// Quotient and root are rounded to nearest. Neither can lie halfway between two floats, and as doubles they are off by far less than the
++// distance they keep from it: so half a unit is added and the rest cut off.
++PS2_RUN_INLINE std::uint32_t nearest(float64_t v) {
++    return bits(static_cast<float32_t>(std::bit_cast<float64_t>(std::bit_cast<std::uint64_t>(v) + 0x10000000u)));
++}
++PS2_RUN_INLINE std::uint32_t div(std::uint32_t a, std::uint32_t b, std::uint32_t &bad) {
++    const std::uint32_t r = nearest(static_cast<float64_t>(reg(a)) / static_cast<float64_t>(reg(b)));
++    bad |= too_big(r) | too_big(b);
++    return r;
++}
++PS2_RUN_INLINE std::uint32_t sqrt(std::uint32_t x, std::uint32_t &bad) {
++    bad |= too_big(x);
++    return nearest(vget_lane_f64(vsqrt_f64(vdup_n_f64(static_cast<float64_t>(reg(x & kAbs)))), 0));
++}
++PS2_RUN_INLINE std::uint32_t cvt_s_w(std::uint32_t v) {
++    __asm__("" : "+r"(v));
++    return bits(vcvts_f32_s32(static_cast<std::int32_t>(v)));
++}
++PS2_RUN_INLINE std::uint32_t cvt_w_s(std::uint32_t x, std::uint32_t &bad) {
++    bad |= too_big(x);
++    return static_cast<std::uint32_t>(vcvts_s32_f32(reg(x)));
++}
++#undef PS2_RUN_INLINE
++#else
++// Elsewhere the model itself, so nothing is ever noted.
++inline constexpr bool failed(std::uint32_t) { return false; }
++template <bool = false> inline std::uint32_t add(std::uint32_t a, std::uint32_t b, std::uint32_t &) { std::uint32_t none = 0; return ee::add(none, a, b); }
++inline std::uint32_t sub(std::uint32_t a, std::uint32_t b, std::uint32_t &bad) { return add(a, b ^ kSign, bad); }
++template <bool = false> inline std::uint32_t mul(std::uint32_t a, std::uint32_t b, std::uint32_t &) { std::uint32_t none = 0; return ee::mul(none, a, b); }
++template <bool = false, bool = false> inline std::uint32_t madd(std::uint32_t acc, std::uint32_t a, std::uint32_t b, std::uint32_t &) { std::uint32_t none = 0; return ee::madd(none, acc, a, b); }
++inline std::uint32_t div(std::uint32_t a, std::uint32_t b, std::uint32_t &) { std::uint32_t none = 0; return ee::div(none, a, b); }
++inline std::uint32_t sqrt(std::uint32_t x, std::uint32_t &) { std::uint32_t none = 0; return ee::sqrt(none, x); }
++inline std::uint32_t cvt_s_w(std::uint32_t v) { return fp::cvt_s_w(v); }
++inline std::uint32_t cvt_w_s(std::uint32_t x, std::uint32_t &) { return fp::cvt_w_s(x); }
++#endif
++
++// key() of a number that is no denormal: a result of the arithmetic above
++inline std::int32_t key_of_result(std::uint32_t x) {
++    const std::uint32_t minus = static_cast<std::uint32_t>(static_cast<std::int32_t>(x) >> 31);
++    return static_cast<std::int32_t>(((x & kAbs) ^ minus) - minus);
++}
++
++}  // namespace run
++
+ }
+ 
+ }
+diff --git a/runtime/include/ps2/vu.hpp b/runtime/include/ps2/vu.hpp
+index 7e48314..89938c9 100644
+--- a/runtime/include/ps2/vu.hpp
++++ b/runtime/include/ps2/vu.hpp
+@@ -315,33 +315,33 @@ inline void clip(Vu0Regs &v, unsigned fs, unsigned ft) {
+ // VU status register Q-unit bits: bit 4 = I (invalid: 0/0, sqrt/rsqrt of negative),
+ // bit 5 = D (divide by zero: non-zero / 0), and bits 10/11 = sticky IS/DS (flag << 6).
+ // Every DIV/SQRT/RSQRT clears I and D, sets any new exception bit, and ORs it into IS/DS.
+-inline void div_status(Vu0Regs &v, std::uint32_t flag) {
+-    v.status = (v.status & ~0x30u) | flag | (flag << 6);
+-}
+-inline void div(Vu0Regs &v, std::uint32_t s, std::uint32_t t) {
++inline void div_status(std::uint32_t &status, std::uint32_t flag) { status = (status & ~0x30u) | flag | (flag << 6); }
++// The quotient, the root and the quotient by a root, with their bits of the status.
++inline std::uint32_t div_q(std::uint32_t &status, std::uint32_t s, std::uint32_t t) {
+     const std::uint32_t a = fp::flush(s), b = fp::flush(t);
+     const fp::Result r = fp::div(a, b);
+-    v.q = r.value;
+-    const std::uint32_t flag = !(b & fp::kAbs) ? ((a & fp::kAbs) ? 0x20u : 0x10u) : 0u;
+-    div_status(v, flag);
++    div_status(status, !(b & fp::kAbs) ? ((a & fp::kAbs) ? 0x20u : 0x10u) : 0u);
++    return r.value;
+ }
+-inline void sqrt(Vu0Regs &v, std::uint32_t t) {
++inline std::uint32_t sqrt_q(std::uint32_t &status, std::uint32_t t) {
+     const std::uint32_t b = fp::flush(t);
+-    v.q = fp::sqrt(b);
+     // Negative non-zero operand sets I/IS (e.g., Ratchet: Deadlocked tests STATUS.I
+     // via CFC2 vi16 after VSQRT to detect degenerate light-aligned capsule shadows).
+-    const std::uint32_t flag = ((b & fp::kSign) && (b & fp::kAbs)) ? 0x10u : 0u;
+-    div_status(v, flag);
++    div_status(status, ((b & fp::kSign) && (b & fp::kAbs)) ? 0x10u : 0u);
++    return fp::sqrt(b);
+ }
+-inline void rsqrt(Vu0Regs &v, std::uint32_t s, std::uint32_t t) {
++inline std::uint32_t rsqrt_q(std::uint32_t &status, std::uint32_t s, std::uint32_t t) {
+     const std::uint32_t a = fp::flush(s), b = fp::flush(t);
+     const fp::Result r = fp::rsqrt(a, b);
+-    v.q = r.value;
+     std::uint32_t flag = 0u;
+     if (!(b & fp::kAbs)) flag = (a & fp::kAbs) ? 0x20u : 0x10u;
+     else if (b & fp::kSign) flag = 0x10u;
+-    div_status(v, flag);
++    div_status(status, flag);
++    return r.value;
+ }
++inline void div(Vu0Regs &v, std::uint32_t s, std::uint32_t t) { v.q = div_q(v.status, s, t); }
++inline void sqrt(Vu0Regs &v, std::uint32_t t) { v.q = sqrt_q(v.status, t); }
++inline void rsqrt(Vu0Regs &v, std::uint32_t s, std::uint32_t t) { v.q = rsqrt_q(v.status, s, t); }
+ 
+ inline void mfir(Vu0Regs &v, unsigned dest, unsigned ft, unsigned is) {
+     const std::uint32_t value = static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int16_t>(v.vi[is])));
+@@ -438,7 +438,8 @@ PS2_VU4 bool any(u32x4 m) {
+ PS2_VU4 u32x4 flush(u32x4 x) { return x & ((u32x4)((x & 0x7F800000u) != 0u) | 0x80000000u); }
+ 
+ #if defined(__aarch64__)
+-// The Switch: the host's own add and multiply, rounded to nearest where the PS2 cuts off (the last bit can differ). A NaN or an
++// The Switch: the host's own add and multiply. The emulation thread cuts off like the PS2 (thread_tune, system.cpp), so a product has the
++// console's bits; a difference can be one unit off, because the console's adder drops bits of the smaller operand first. A NaN or an
+ // infinity among the operands always gives one in the result, so only the result is checked. This is what the port ran before the
+ // upstream merge; the exact versions below cost Tekken 5's fights about 2 ms of the emulation thread a frame (52-54 instead of
+ // 60 fps, PS2_EE_SAMPLE on Practice, Dragon's Nest, 2026-12-07). PS2_VU4_EXACT (compile time) or the environment variable
+diff --git a/runtime/include/ps2/vu_ops.hpp b/runtime/include/ps2/vu_ops.hpp
+index 5bb6218..6a42eef 100644
+--- a/runtime/include/ps2/vu_ops.hpp
++++ b/runtime/include/ps2/vu_ops.hpp
+@@ -1223,6 +1223,41 @@ PS2_VU_INLINE v4u xadd(v4u a, v4u b) { return v4u{fp::add(a[0], b[0]), fp::add(a
+ PS2_VU_INLINE v4u xsub(v4u a, v4u b) { return v4u{fp::sub(a[0], b[0]), fp::sub(a[1], b[1]), fp::sub(a[2], b[2]), fp::sub(a[3], b[3])}; }
+ #endif
+ 
++#if defined(__aarch64__)
++// Which instructions are cheap differs between the console and an emulator of it, where the program is translated once more: there a compare
++// with zero (CMLT, FCMEQ), an unsigned compare (CMHI, CMGE) and BSL cost six to twelve cycles in a chain, but a shift, a signed CMGT, a
++// minimum and a single AND or EOR one (measured in Eden on a Skylake). On the console they all cost about the same. The compilers prefer the
++// former, so the two that matter are written down here.
++PS2_VU_INLINE v4u vnegative(v4u x) {  // all bits of the lanes with the sign bit set
++    v4u out;
++    __asm__("sshr %0.4s, %1.4s, #31" : "=w"(out) : "w"(x));
++    return out;
++}
++PS2_VU_INLINE v4u vpick(v4u a, v4u b, v4u mask) {  // b where the mask is set, else a
++    v4u change = (a ^ b) & mask;
++    __asm__("" : "+w"(change));
++    return a ^ change;
++}
++#endif
++// Unless both are negative that is the order of the bits as signed integers. Of two negative numbers the larger one has the smaller magnitude:
++// it is the smaller one as an unsigned integer.
++#if defined(__aarch64__)
++PS2_VU_INLINE v4u vmax(v4u a, v4u b) {
++    const v4u high = (v4u)vmaxq_s32((int32x4_t)a, (int32x4_t)b);
++    return vpick(high, (v4u)vminq_u32((uint32x4_t)a, (uint32x4_t)b), vnegative(high));  // negative only when both are
++}
++PS2_VU_INLINE v4u vmin(v4u a, v4u b) {
++    const v4u low = (v4u)vminq_s32((int32x4_t)a, (int32x4_t)b);
++    return vpick(low, (v4u)vmaxq_u32((uint32x4_t)a, (uint32x4_t)b), vnegative(a & b));
++}
++#elif defined(__SSE4_1__)
++PS2_VU_INLINE v4u vmax(v4u a, v4u b) {
++    return (v4u)_mm_blendv_ps((__m128)_mm_max_epi32((__m128i)a, (__m128i)b), (__m128)_mm_min_epu32((__m128i)a, (__m128i)b), (__m128)(a & b));
++}
++PS2_VU_INLINE v4u vmin(v4u a, v4u b) {
++    return (v4u)_mm_blendv_ps((__m128)_mm_min_epi32((__m128i)a, (__m128i)b), (__m128)_mm_max_epu32((__m128i)a, (__m128i)b), (__m128)(a & b));
++}
++#else
+ PS2_VU_INLINE v4i vkey(v4u x) {
+     const v4i m = (v4i)(x & 0x7FFFFFFFu);
+     const v4i negative = (v4i)((x & 0x80000000u) != 0u);
+@@ -1231,21 +1266,14 @@ PS2_VU_INLINE v4i vkey(v4u x) {
+     return (m & ~negative) | (((-m) - (v4i){1, 1, 1, 1}) & negative);
+ }
+ PS2_VU_INLINE v4u vmax(v4u a, v4u b) {
+-#if 0  // exact even in the fast mode (post-merge lazy clean-up leaves raw values here)
+-    return (v4u)vmaxq_f32((float32x4_t)a, (float32x4_t)b);
+-#else
+     const v4u ge = (v4u)(vkey(a) >= vkey(b));
+     return (a & ge) | (b & ~ge);
+-#endif
+ }
+ PS2_VU_INLINE v4u vmin(v4u a, v4u b) {
+-#if 0  // exact even in the fast mode (post-merge lazy clean-up leaves raw values here)
+-    return (v4u)vminq_f32((float32x4_t)a, (float32x4_t)b);
+-#else
+     const v4u le = (v4u)(vkey(a) <= vkey(b));
+     return (a & le) | (b & ~le);
+-#endif
+ }
++#endif
+ PS2_VU_INLINE v4u vabs(v4u a) { return a & 0x7FFFFFFFu; }
+ PS2_VU_INLINE v4u vftoi_generic(v4u x, int fraction) {
+     const v4f f = (v4f)vfix(x) * static_cast<float>(1u << fraction);
+@@ -1384,6 +1412,17 @@ PS2_VU_INLINE std::uint32_t clip_value(const Vu0Regs &r, const Reg128 &s, std::u
+ // makes a number with exponent 0 a zero and otherwise compares sign and magnitude as a signed integer, and the limit is the
+ // magnitude of w (0 for exponent 0). So a lane is above +|w| when it is positive and its magnitude is above the limit, below
+ // -|w| when it is negative and its magnitude is above it; a zero (or a flushed denormal) of either sign is neither.
++#if defined(__aarch64__)
++// The six bits. The limit is the size of w, 0 for a number with the exponent 0; a lane with the exponent 0 is within every limit. Both come out
++// right when the limit is never below the largest number of that kind. A negative lane has the bit next to the one of a positive lane.
++PS2_VU_INLINE std::uint32_t vclip_bits(v4u s, v4u w) {
++    static constexpr uint32x4_t kBits = {1u, 4u, 16u, 0u};
++    const int32x4_t size = vreinterpretq_s32_f32(vabsq_f32((float32x4_t)s));
++    const int32x4_t limit = vmaxq_s32(vreinterpretq_s32_f32(vabsq_f32((float32x4_t)w)), vdupq_n_s32(0x007FFFFF));
++    const uint32x4_t bits = vaddq_u32(kBits, vandq_u32((uint32x4_t)vnegative(s), kBits));
++    return vaddvq_u32(vandq_u32(vcgtq_s32(size, limit), bits));
++}
++#endif
+ inline constexpr std::uint8_t kClipSpread[8] = {0, 1, 4, 5, 16, 17, 20, 21};
+ PS2_VU_INLINE std::uint32_t vclip_value(const Vu0Regs &r, const Reg128 &s, std::uint32_t w) {
+ #if defined(__SSE2__)
+@@ -1398,16 +1437,7 @@ PS2_VU_INLINE std::uint32_t vclip_value(const Vu0Regs &r, const Reg128 &s, std::
+     return ((r.clip << 6) | kClipSpread[pos] | (static_cast<std::uint32_t>(kClipSpread[neg]) << 1)) & 0xFFFFFFu;
+ #elif defined(__aarch64__)
+     // As above: lane x, y, z of "above" give the clip bits 0/1, 2/3, 4/5 (positive, negative); w gives none.
+-    static constexpr uint32x4_t pb = {1u, 4u, 16u, 0u}, nb = {2u, 8u, 32u, 0u};
+-    uint32x4_t v;
+-    std::memcpy(&v, &s, 16);
+-    const uint32x4_t zero_exp = vceqq_u32(vandq_u32(v, vdupq_n_u32(0x7F800000u)), vdupq_n_u32(0u));
+-    const uint32x4_t mag = vbicq_u32(vandq_u32(v, vdupq_n_u32(0x7FFFFFFFu)), zero_exp);
+-    const std::uint32_t lim = (w & 0x7F800000u) ? (w & 0x7FFFFFFFu) : 0u;
+-    const uint32x4_t above = vcgtq_s32(vreinterpretq_s32_u32(mag), vdupq_n_s32(static_cast<std::int32_t>(lim)));
+-    const uint32x4_t neg = vcltq_s32(vreinterpretq_s32_u32(v), vdupq_n_s32(0));
+-    const std::uint32_t bits = vaddvq_u32(vorrq_u32(vandq_u32(vbicq_u32(above, neg), pb), vandq_u32(vandq_u32(above, neg), nb)));
+-    return ((r.clip << 6) | bits) & 0xFFFFFFu;
++    return ((r.clip << 6) | vclip_bits(vload(s), vsplat(w))) & 0xFFFFFFu;
+ #else
+     return clip_value(r, s, w);
+ #endif
+@@ -1632,7 +1662,7 @@ struct FlagPipeV : FlagPipe {
+         static constexpr uint32x4_t zb = {0x8u, 0x4u, 0x2u, 0x1u}, sb = {0x80u, 0x40u, 0x20u, 0x10u}, ob = {0x8000u, 0x4000u, 0x2000u, 0x1000u};
+         const uint32x4_t x = (uint32x4_t)v;
+         const uint32x4_t zm = vceqq_u32(vandq_u32(x, vdupq_n_u32(0x7F800000u)), vdupq_n_u32(0u));
+-        const uint32x4_t sm = vcltq_s32(vreinterpretq_s32_u32(x), vdupq_n_s32(0));
++        const uint32x4_t sm = (uint32x4_t)vnegative(v);
+         const uint32x4_t om = vceqq_u32(vandq_u32(x, vdupq_n_u32(0x7FFFFFFFu)), vdupq_n_u32(0x7FFFFFFFu));
+         return vaddvq_u32(vorrq_u32(vorrq_u32(vandq_u32(zm, zb), vandq_u32(sm, sb)), vandq_u32(om, ob)));
+ #else
+@@ -1730,6 +1760,122 @@ PS2_VU_INLINE void set_vi(Vu0Regs &r, unsigned i, std::uint32_t v) {
+ PS2_VU_INLINE void set_vi(std::uint16_t &dst, std::uint32_t v) { dst = static_cast<std::uint16_t>(v); }
+ PS2_VU_INLINE void drop_vi(std::uint32_t) {}
+ 
++// What the quick form of a VU0 program is made of (recomp/vu0_quick.hpp): registers in local variables, and the results the host's arithmetic
++// cannot stand for marked instead of put right one by one.
++namespace quick {
++template <unsigned D> inline constexpr std::uint32_t kLaneBits[4] = {D & 8u ? ~0u : 0u, D & 4u ? ~0u : 0u, D & 2u ? ~0u : 0u, D & 1u ? ~0u : 0u};
++template <unsigned D> PS2_VU_INLINE v4u lanes(std::uint32_t bits = ~0u) { return v4u{kLaneBits<D>[0] & bits, kLaneBits<D>[1] & bits, kLaneBits<D>[2] & bits, kLaneBits<D>[3] & bits}; }
++// The lanes D (8 = x) of `now`, the others of `old`.
++template <unsigned D> PS2_VU_INLINE v4u merge(v4u old, v4u now) { return __builtin_shufflevector(old, now, D & 8u ? 4 : 0, D & 4u ? 5 : 1, D & 2u ? 6 : 2, D & 1u ? 7 : 3); }
++PS2_VU_INLINE std::uint32_t half(const std::uint8_t *at) {
++    std::uint16_t v;
++    std::memcpy(&v, at, 2);
++    return v;
++}
++PS2_VU_INLINE v4u ftoi(v4u x, int fraction) { return v4u{fp::to_fixed(x[0], fraction), fp::to_fixed(x[1], fraction), fp::to_fixed(x[2], fraction), fp::to_fixed(x[3], fraction)}; }
++template <int L> PS2_VU_INLINE std::uint32_t sqrt(v4u t, std::uint32_t &status) { return vu::sqrt_q(status, t[L]); }
++template <int A, int B> PS2_VU_INLINE std::uint32_t rsqrt(v4u s, v4u t, std::uint32_t &status) { return vu::rsqrt_q(status, s[A], t[B]); }
++
++#if defined(__aarch64__) && !defined(PS2_VU4_EXACT)
++// The results of the host's own arithmetic (vu::v4, add_flushed_rn): an exponent of 255 marks one. Seen as an integer without its sign such a
++// number is above all others, so the largest one tells whether there was any.
++struct Marks {
++    uint32x4_t top = vdupq_n_u32(0);
++    std::uint32_t odd = 0;
++    // D: the lanes the instruction writes, W: the lanes nothing else would show (the rest go into more arithmetic, whose results show them)
++    template <unsigned D, unsigned W> PS2_VU_INLINE void note(v4u r, v4u) {
++        if constexpr (W == 15u) top = vmaxq_u32(top, vreinterpretq_u32_f32(vabsq_f32((float32x4_t)r)));
++        else if constexpr (W != 0u) top = vmaxq_u32(top, (uint32x4_t)(r & lanes<W>(0x7FFFFFFFu)));
++    }
++    PS2_VU_INLINE bool any() const { return (vmaxvq_u32(top) >= 0x7F800000u) | (odd != 0u); }
++};
++// Exact for numbers of up to 24 bits; a larger one, which has to be cut off, is marked.
++template <unsigned D, int F> PS2_VU_INLINE v4u itof(v4u x, Marks &marks) {
++    const v4u size = (v4u)vqshlq_n_s32(vqabsq_s32((int32x4_t)x), 7);
++    marks.top = vmaxq_u32(marks.top, (uint32x4_t)(D == 15u ? size : size & lanes<D>()));
++    if constexpr (F == 0) return (v4u)vcvtq_f32_s32((int32x4_t)x);
++    else return (v4u)vcvtq_n_f32_s32((int32x4_t)x, F);
++}
++PS2_VU_INLINE std::uint32_t clip_bits(v4u s, v4u w) { return vclip_bits(s, w); }
++// The MAC flags of a result in the lanes D, as far as `mask` asks for them. A result is never a denormal here, and never the largest number.
++template <unsigned D> PS2_VU_INLINE std::uint32_t mac(v4u v, std::uint32_t mask) {
++    static constexpr uint32x4_t zero = {D & 8u, D & 4u, D & 2u, D & 1u}, sign = {(D & 8u) << 4, (D & 4u) << 4, (D & 2u) << 4, (D & 1u) << 4};
++    const bool no_zero = __builtin_constant_p(mask) && !(mask & 0x0Fu), no_sign = __builtin_constant_p(mask) && !(mask & 0xF0u);
++    const uint32x4_t negative = vandq_u32((uint32x4_t)vnegative(v), sign), nothing = vandq_u32(vceqzq_u32((uint32x4_t)(v & 0x7FFFFFFFu)), zero);
++    if (no_zero) return vaddvq_u32(negative) & mask;
++    if (no_sign) return vaddvq_u32(nothing) & mask;
++    return vaddvq_u32(vorrq_u32(negative, nothing)) & mask;
++}
++// vu::div for the usual operands. A divisor of 0 and a quotient that is no ordinary number are marked.
++template <int A, int B> PS2_VU_INLINE std::uint32_t div(v4u s, v4u t, std::uint32_t &status, Marks &marks) {
++    const double a = static_cast<double>(((v4f)s)[A]), b = static_cast<double>(((v4f)t)[B]);
++    const std::uint64_t bits = std::bit_cast<std::uint64_t>(a / b);
++    const std::uint64_t size = (bits & 0x7FFFFFFFFFFFFFFFull) >> 29;  // the exponent and the 23 bits of the significand that are kept
++    const bool zero = size == 0u;
++    marks.odd |= zero ? a != 0.0 : size - (std::uint64_t{897u} << 23) >= (std::uint64_t{254u} << 23);
++    status &= ~0x30u;
++    return (static_cast<std::uint32_t>(bits >> 32) & 0x80000000u) | (zero ? 0u : static_cast<std::uint32_t>(size - (std::uint64_t{896u} << 23)));
++}
++#else
++// The exact arithmetic of vu::v4 marks what it cannot do itself.
++struct Marks {
++    v4u bad{};
++    template <unsigned D, unsigned W> PS2_VU_INLINE void note(v4u, v4u marked) { bad |= marked & lanes<D>(); }
++    PS2_VU_INLINE bool any() const { return vu::v4::any(bad); }
++};
++template <unsigned, int F> PS2_VU_INLINE v4u itof(v4u x, Marks &) {
++    const auto lane = [&](int i) { return fp::from_fixed(static_cast<std::int32_t>(x[i]), F); };
++    return v4u{lane(0), lane(1), lane(2), lane(3)};
++}
++PS2_VU_INLINE std::uint32_t clip_bits(v4u s, v4u w) {
++    const std::int32_t limit = fp::key(w[0] & fp::kAbs);
++    std::uint32_t bits = 0;
++    for (int i = 0; i < 3; ++i) {
++        const std::int32_t x = fp::key(s[i]);
++        bits |= (x > limit ? 1u << (i * 2) : 0u) | (x < -limit ? 2u << (i * 2) : 0u);
++    }
++    return bits;
++}
++template <unsigned D> PS2_VU_INLINE std::uint32_t mac(v4u v, std::uint32_t mask) {
++    std::uint32_t bits = 0;
++    for (int i = 0; i < 4; ++i)
++        if (D & (8u >> i)) bits |= ((v[i] & 0x7F800000u ? 0u : 1u) | (v[i] & 0x80000000u ? 0x10u : 0u)) << (3 - i);
++    return bits & mask;
++}
++template <int A, int B> PS2_VU_INLINE std::uint32_t div(v4u s, v4u t, std::uint32_t &status, Marks &) { return vu::div_q(status, s[A], t[B]); }
++#endif
++
++// The program: its quick form, or the full one when that cannot do it. A dead flag site only adds the sticky zero and sign bits of the status,
++// so the quick form is for the usual case that both are set already.
++template <bool (*Quick)(Vu0Regs &, const std::uint8_t *), void (*Full)(Vu0Regs &, std::uint8_t *)>
++PS2_VU_INLINE void run(Vu0Regs &r, std::uint8_t *mem) {
++#ifdef PS2_VU0_QUICK_CHECK
++    // a build that runs both and says where they differ
++    static unsigned long long runs = 0, given_up = 0, wrong = 0;
++    Vu0Regs before = r;
++    const bool done = (r.status & 0xC0u) == 0xC0u && Quick(r, mem);
++    ++runs;
++    given_up += !done;
++    if (done) {
++        Full(before, mem);
++        for (int i = 0; i < 33; ++i)
++            if (std::memcmp(i < 32 ? &r.vf[i] : &r.acc, i < 32 ? &before.vf[i] : &before.acc, 16) && ++wrong < 20)
++                std::fprintf(stderr, "[vu0] quick form: register %d is %08X %08X %08X %08X, not %08X %08X %08X %08X\n", i, (i < 32 ? r.vf[i] : r.acc).w[0], (i < 32 ? r.vf[i] : r.acc).w[1], (i < 32 ? r.vf[i] : r.acc).w[2],
++                             (i < 32 ? r.vf[i] : r.acc).w[3], (i < 32 ? before.vf[i] : before.acc).w[0], (i < 32 ? before.vf[i] : before.acc).w[1], (i < 32 ? before.vf[i] : before.acc).w[2], (i < 32 ? before.vf[i] : before.acc).w[3]);
++        if ((std::memcmp(r.vi, before.vi, sizeof r.vi) || r.q != before.q || r.i != before.i || r.mac != before.mac || r.status != before.status || r.clip != before.clip || r.tpc != before.tpc) && ++wrong < 20)
++            std::fprintf(stderr, "[vu0] quick form: q %08X i %08X mac %04X status %03X clip %06X tpc %X, not q %08X i %08X mac %04X status %03X clip %06X tpc %X\n", r.q, r.i, r.mac, r.status, r.clip, r.tpc, before.q, before.i,
++                         before.mac, before.status, before.clip, before.tpc);
++    } else {
++        Full(r, mem);
++    }
++    if (runs % 100000 == 0) std::fprintf(stderr, "[vu0] quick form: %llu runs, %llu given up, %llu wrong\n", runs, given_up, wrong);
++#else
++    if (__builtin_expect((r.status & 0xC0u) == 0xC0u, 1) && __builtin_expect(Quick(r, mem), 1)) return;
++    Full(r, mem);
++#endif
++}
++}  // namespace quick
++
+ // The VU1 elementary function unit. Keep this integer-only so compiled programs can call it in their own rounding
+ // mode. The instruction sequences follow the VU User's Manual, section 7.2. The order of the operands matters.
+ //
+@@ -2343,6 +2489,75 @@ PS2_VU_INLINE void advance_waits(vu::Entry &start, std::uint32_t now) {
+     }
+ }
+ 
++// What the quick form of a VU1 program is made of besides (recomp/vu1_quick.hpp): the registers are local variables.
++namespace quick {
++// A store of the lanes D. Two or three go in with the rest of the quadword as it is, so that a load of all of it finds one store.
++template <unsigned D> PS2_VU_INLINE void put(std::uint8_t *at, v4u v) {
++    if constexpr (D == 15u) {
++        std::memcpy(at, &v, 16);
++    } else if constexpr (D == 8u || D == 4u || D == 2u || D == 1u) {
++        constexpr int lane = D == 8u ? 0 : D == 4u ? 1 : D == 2u ? 2 : 3;
++        const std::uint32_t x = v[lane];
++        std::memcpy(at + 4 * lane, &x, 4);
++    } else if constexpr (D != 0u) {
++        v = merge<D>(vload_ptr(at), v);
++        std::memcpy(at, &v, 16);
++    }
++}
++// The MAC and the low status bits of the last result (FlagPipeV::written), as FlagPipeV::finish() leaves them.
++PS2_VU_INLINE void leave_flags(Vu0Regs &r, std::uint32_t status, v4u last) {
++    const std::uint32_t mac = FlagPipeV::mac_of(last);
++    r.mac = mac;
++    r.status = (status & 0xFF0u) | FlagPipeV::low_of(mac);
++}
++// The rare quotients. On the Switch the caller's vectors stay where they are.
++#if defined(__aarch64__)
++#define PS2_VU_QUICK_COLD PS2_VU_PRESERVE_ALL
++#else
++#define PS2_VU_QUICK_COLD
++#endif
++PS2_VU_QUICK_COLD inline __attribute__((noinline, cold)) std::uint64_t divide_long(std::uint32_t status, std::uint32_t s, std::uint32_t t) {
++    const std::uint32_t q = vu::div_q(status, s, t);
++    return (std::uint64_t{status} << 32) | q;
++}
++// DIV, as vdivz() does it.
++PS2_VU_INLINE void divide(std::uint32_t s, std::uint32_t t, v4u divisor, std::uint32_t &status, std::uint32_t &q, v4u &operand) {
++#if PS2_VU_DAZ
++    const std::uint32_t es = (s >> 23) & 0xFFu, et = (t >> 23) & 0xFFu;
++    if (es - 1u < 254u && et - 1u < 254u && es - et + 125u <= 252u) [[likely]] {
++#if defined(__aarch64__)
++        const float x = vgetq_lane_f32((float32x4_t)vopaque(vsplat(s)), 0) / vgetq_lane_f32((float32x4_t)vopaque(divisor), 0);
++        operand = vopaque((v4u)vdupq_n_f32(x));
++        q = std::bit_cast<std::uint32_t>(x);
++#else
++        const __m128 x = _mm_div_ss((__m128)vopaque((v4u)_mm_cvtsi32_si128(static_cast<int>(s))), (__m128)vopaque(divisor));
++        operand = (v4u)_mm_shuffle_ps(x, x, 0);
++        q = static_cast<std::uint32_t>(_mm_cvtsi128_si32(_mm_castps_si128(x)));
++#endif
++        status &= ~0x30u;
++        return;
++    }
++#endif
++    const std::uint64_t both = divide_long(status, s, t);
++    status = static_cast<std::uint32_t>(both >> 32);
++    q = static_cast<std::uint32_t>(both);
++    operand = vqd(q);
++}
++// SQRT and RSQRT. The status goes through a copy, so that the program's own never has to be in memory.
++PS2_VU_INLINE std::uint32_t root(std::uint32_t &status, std::uint32_t t) {
++    std::uint32_t flags = status;
++    const std::uint32_t q = vu::sqrt_q(flags, t);
++    status = flags;
++    return q;
++}
++PS2_VU_INLINE std::uint32_t inverse_root(std::uint32_t &status, std::uint32_t s, std::uint32_t t) {
++    std::uint32_t flags = status;
++    const std::uint32_t q = vu::rsqrt_q(flags, s, t);
++    status = flags;
++    return q;
++}
++}  // namespace quick
++
+ // ---- Tekken 5, VU1 program A6D41E2C5599B80E (loop at 0x1FA0): matrix palette skinning, by hand (PS2_VU_HAND=1) ----
+ //
+ // Per vertex, at i4: position (w is left as it is) and normal; at i5: four weights, then four matrix addresses (relative to 936).
+diff --git a/tests/float_run.cpp b/tests/float_run.cpp
+new file mode 100644
+index 0000000..a5ca626
+--- /dev/null
++++ b/tests/float_run.cpp
+@@ -0,0 +1,124 @@
++// The float operations that the translation uses in runs (ps2/fpu.hpp, namespace run) against the model they stand for: the same bits, or a note
++// that the model has to do it. Only an AArch64 build has forms of its own, so this is for a Switch or an emulator of one: built as an .nro
++// it writes its result to sdmc:/float_run.txt. No game needed.
++//   float_run [millions of rounds]
++#include "ps2/fpu.hpp"
++
++#include <cstdio>
++#include <cstdlib>
++#if defined(__SWITCH__)
++#include <switch.h>
++#endif
++
++namespace fp = ps2::fp;
++namespace ee = ps2::fp::ee;
++namespace run = ps2::fp::ee::run;
++using u32 = std::uint32_t;
++
++namespace {
++
++std::FILE *g_out = stdout;
++std::uint64_t g_seed = 0x9E3779B97F4A7C15ull;
++u32 any() {
++    g_seed ^= g_seed << 13;
++    g_seed ^= g_seed >> 7;
++    g_seed ^= g_seed << 17;
++    return static_cast<u32>(g_seed >> 16);
++}
++const u32 kEdge[] = {
++    0x00000000u, 0x00000001u, 0x00000002u, 0x007FFFFFu, 0x00800000u, 0x00800001u, 0x00800002u, 0x00FFFFFFu, 0x01000000u, 0x01800000u, 0x0C000000u, 0x33800000u, 0x34000001u, 0x3EFFFFFFu,
++    0x3F000000u, 0x3F7FFFFFu, 0x3F800000u, 0x3F800001u, 0x3F800002u, 0x3F800003u, 0x3FC00000u, 0x3FFFFFFFu, 0x40000000u, 0x40490FDBu, 0x40400000u, 0x4AFFFFFFu, 0x4B7FFFFFu, 0x4B800001u,
++    0x4EFFFFFFu, 0x4F000000u, 0x4F000001u, 0x5F000000u, 0x7E800000u, 0x7EFFFFFFu, 0x7F000000u, 0x7F000FFFu, 0x7F001000u, 0x7F7FFFFFu, 0x7F800000u, 0x7F800001u, 0x7FC00000u, 0x7FFFFFFFu,
++};
++// Numbers with everything that makes a difference: any bits, exponents close to another number's, short significands, zeros, the ends of the range
++u32 number(u32 near) {
++    const u32 kind = any() & 15u, r = any();
++    const auto close = [&](u32 width) { return (r & 0x807FFFFFu) | (((fp::exponent(near) + any() % width - width / 2u) & 0xFFu) << 23); };
++    switch (kind) {
++    case 0: case 1: return r;
++    case 2: case 3: case 4: case 5: return close(60);
++    case 6: case 7: return close(6);
++    case 8: return (r & 0x80000000u) | kEdge[any() % (sizeof kEdge / sizeof kEdge[0])];
++    case 9: return r & 0xFFC00000u;
++    case 10: return r & 0x80000000u;
++    case 11: return near ^ (r & 0x80000003u);
++    case 12: return close(60) & 0xFFFFF000u;
++    case 13: return (r & 0x80000000u) | ((any() % 255u) << 23) | ((r & 1u) << 22);
++    case 14: return (close(4) & ~0xFFu) | (r & 3u);
++    default: return near;
++    }
++}
++
++struct Tally {
++    const char *name;
++    std::uint64_t runs = 0, noted = 0, wrong = 0;
++    void look(u32 want, u32 got, u32 bad, u32 slow, u32 c, u32 a, u32 b) {
++        ++runs;
++        if (run::failed(bad)) ++noted, got = slow;
++        if (got != want && ++wrong <= 5) std::fprintf(g_out, "  %s: acc %08X a %08X b %08X: model %08X, run %08X\n", name, c, a, b, want, got);
++    }
++};
++Tally t_add{"add"}, t_same{"add, one sign"}, t_sub{"sub"}, t_mul{"mul"}, t_even{"mul, bit 1 clear"}, t_madd{"madd"}, t_madd_same{"madd, one sign"}, t_div{"div"}, t_sqrt{"sqrt"}, t_sw{"cvt_s_w"}, t_ws{"cvt_w_s"}, t_key{"key_of_result"};
++
++void check(u32 c, u32 a, u32 b) {
++    u32 none = 0, bad, r;
++#define SAME(tally, want, got, slow) \
++    bad = 0;                         \
++    r = got;                         \
++    tally.look(want, r, bad, slow, c, a, b);
++    SAME(t_add, ee::plain::add(none, a, b), run::add(a, b, bad), run::slow_add(a, b))
++    const u32 b_same = (b & fp::kAbs) | (a & fp::kSign);
++    SAME(t_same, ee::plain::add(none, a, b_same), run::add<true>(a, b_same, bad), run::slow_add(a, b_same))
++    SAME(t_sub, ee::plain::sub(none, a, b), run::sub(a, b, bad), run::slow_sub(a, b))
++    SAME(t_mul, ee::plain::mul(none, a, b), run::mul(a, b, bad), run::slow_mul(a, b))
++    const u32 b_even = b & ~2u;
++    SAME(t_even, ee::plain::mul(none, a, b_even), run::mul<true>(a, b_even, bad), run::slow_mul(a, b_even))
++    SAME(t_madd, ee::plain::madd(none, c, a, b), run::madd(c, a, b, bad), run::slow_madd(c, a, b))
++    const u32 c_same = (c & fp::kAbs) | ((a ^ b) & fp::kSign);
++    SAME(t_madd_same, ee::plain::madd(none, c_same, a, b), (run::madd<true>(c_same, a, b, bad)), run::slow_madd(c_same, a, b))
++    SAME(t_div, ee::div(none, a, b), run::div(a, b, bad), run::slow_div(a, b))
++    SAME(t_sqrt, ee::sqrt(none, a), run::sqrt(a, bad), run::slow_sqrt(a))
++    SAME(t_sw, fp::cvt_s_w(a), run::cvt_s_w(a), 0u)
++    SAME(t_ws, fp::cvt_w_s(a), run::cvt_w_s(a, bad), fp::cvt_w_s(a))
++    const u32 sum = ee::plain::add(none, a, b);
++    SAME(t_key, static_cast<u32>(fp::key(sum)), static_cast<u32>(run::key_of_result(sum)), 0u)
++#undef SAME
++}
++
++}  // namespace
++
++int main(int argc, char **argv) {
++    std::uint64_t rounds = (argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 6) * 1000000ull;
++#if defined(__SWITCH__)
++    g_out = std::fopen("sdmc:/float_run.txt", "w");
++#endif
++#if defined(PS2_EE_FPU_RUNS)
++    __asm__ __volatile__("msr fpcr, %0" : : "r"((1ul << 24) | (3ul << 22)));  // as the emulation thread has it (thread_tune, system.cpp)
++#else
++    std::fprintf(g_out, "this build uses the model itself in a run\n");
++    rounds = 1000;
++#endif
++    for (const u32 a : kEdge)
++        for (const u32 b : kEdge)
++            for (const u32 c : kEdge)
++                for (u32 s = 0; s < 8; ++s) check(c ^ (s << 29 & fp::kSign), a ^ (s << 30 & fp::kSign), b ^ (s << 31));
++    u32 near = fp::kOne;
++    for (std::uint64_t n = 0; n < rounds; ++n) {
++        const u32 a = number(near), b = number(a);
++        u32 none = 0;
++        const u32 c = number(ee::plain::mul(none, a, b));
++        check(c, a, b);
++        near = n & 1u ? c : b;
++    }
++    std::uint64_t wrong = 0;
++    for (const Tally *t : {&t_add, &t_same, &t_sub, &t_mul, &t_even, &t_madd, &t_madd_same, &t_div, &t_sqrt, &t_sw, &t_ws, &t_key}) {
++        std::fprintf(g_out, "%-17s %llu, left to the model %llu, wrong %llu\n", t->name, static_cast<unsigned long long>(t->runs), static_cast<unsigned long long>(t->noted), static_cast<unsigned long long>(t->wrong));
++        wrong += t->wrong;
++    }
++    std::fprintf(g_out, wrong ? "FAILED\n" : "all the same\n");
++#if defined(__SWITCH__)
++    std::fclose(g_out);
++    svcExitProcess();
++#endif
++    return wrong != 0;
++}
+diff --git a/tests/vu_forms.cpp b/tests/vu_forms.cpp
+new file mode 100644
+index 0000000..8affff0
+--- /dev/null
++++ b/tests/vu_forms.cpp
+@@ -0,0 +1,122 @@
++// The short forms of the vector units' instructions that the compiled programs use (ps2/vu_ops.hpp) against the plain models they stand for: MAX,
++// MINI, the bits of a CLIP, the MAC flags of a result, a store of some lanes and DIV. Several are written twice, for x86 and for AArch64, so this
++// is for both: on a PC a program, on a Switch or an emulator of one an .nro that writes its result to sdmc:/vu_forms.txt. No game needed.
++//   vu_forms [millions of rounds]
++#include "ps2/vu_ops.hpp"
++
++#include <cstdio>
++#include <cstdlib>
++#if defined(__SWITCH__)
++#include <switch.h>
++#endif
++
++using namespace ps2;
++using namespace ps2::vuops;
++using u32 = std::uint32_t;
++
++// What the header leaves to the runtime. Nothing here sends a packet.
++namespace ps2 { std::uint8_t g_vu1_code[16384]; }
++namespace ps2::vu { void kick(Kick &, std::uint32_t) {} void late_stores(Kick &, std::uint32_t, const StoreNote *, std::uint32_t) {} }
++
++namespace {
++
++std::FILE *g_out = stdout;
++std::uint64_t g_seed = 0x9E3779B97F4A7C15ull, g_wrong = 0;
++u32 any() {
++    g_seed ^= g_seed << 13;
++    g_seed ^= g_seed >> 7;
++    g_seed ^= g_seed << 17;
++    return static_cast<u32>(g_seed >> 16);
++}
++const u32 kEdge[] = {0x00000000u, 0x00000001u, 0x007FFFFFu, 0x00800000u, 0x00800001u, 0x00FFFFFFu, 0x3F7FFFFFu, 0x3F800000u, 0x3F800001u, 0x4B800000u, 0x7E800000u,
++                     0x7F000000u, 0x7F7FFFFEu, 0x7F7FFFFFu, 0x7F800000u, 0x7F800001u, 0x7FC00000u, 0x7FFFFFFFu};
++u32 number(u32 near) {
++    const u32 r = any();
++    switch (any() & 7u) {
++    case 0: case 1: return r;
++    case 2: case 3: return (r & 0x80000000u) | kEdge[any() % (sizeof kEdge / sizeof kEdge[0])];
++    case 4: return near ^ (r & 0x80000003u);
++    case 5: return near;
++    default: return (r & 0x807FFFFFu) | ((((near >> 23) & 0xFFu) + r % 5u - 2u) & 0xFFu) << 23;
++    }
++}
++v4u numbers(v4u near) { return v4u{number(near[0]), number(near[1]), number(near[2]), number(near[3])}; }
++// a result of the arithmetic: no exponent of 255, no denormal
++u32 result() {
++    const u32 x = number(0x3F800000u), e = (x >> 23) & 0xFFu;
++    return e == 0u ? x & 0x80000000u : e == 0xFFu ? (x & 0x80000000u) | 0x7F7FFFFFu : x;
++}
++void look(const char *name, u32 want, u32 got, u32 a, u32 b) {
++    if (want != got && ++g_wrong <= 20) std::fprintf(g_out, "  %s of %08X and %08X: %08X, not %08X\n", name, a, b, got, want);
++}
++u32 plain_clip(v4u s, u32 w) {
++    const std::int32_t limit = fp::key(w & fp::kAbs);
++    u32 bits = 0;
++    for (int i = 0; i < 3; ++i) {
++        const std::int32_t x = fp::key(s[i]);
++        bits |= (x > limit ? 1u << (i * 2) : 0u) | (x < -limit ? 2u << (i * 2) : 0u);
++    }
++    return bits;
++}
++template <unsigned D> u32 plain_mac(v4u v) {
++    u32 bits = 0;
++    for (int i = 0; i < 4; ++i)
++        if (D & (8u >> i)) bits |= ((v[i] & 0x7F800000u ? 0u : 1u) | (v[i] & 0x80000000u ? 0x10u : 0u)) << (3 - i);
++    return bits;
++}
++template <unsigned D> void lanes_of() {
++    const v4u v = {result(), result(), result(), result()}, old = {any(), any(), any(), any()};
++    look("MAC", plain_mac<D>(v), quick::mac<D>(v, 0xFFFFu), v[0], v[1]);
++    look("MAC of a kept result", plain_mac<D>(v), FlagPipeV::mac_of(FlagPipeV::written<D>(v)), v[0], v[1]);
++    alignas(16) std::uint8_t at[16];
++    std::memcpy(at, &old, 16);
++    quick::put<D>(at, v);
++    const v4u now = vload_ptr(at);
++    for (int i = 0; i < 4; ++i) look("a store", D & (8u >> i) ? v[i] : old[i], now[i], D, static_cast<u32>(i));
++}
++template <unsigned D> void every() {
++    lanes_of<D>();
++    if constexpr (D != 0u) every<D - 1u>();
++}
++__attribute__((noinline)) void divide(u32 s, u32 t, u32 &status, u32 &q, v4u &operand) { quick::divide(s, t, vopaque(vclamp(vsplat(t))), status, q, operand); }
++
++}  // namespace
++
++int main(int argc, char **argv) {
++#if defined(__SWITCH__)
++    if (std::FILE *f = std::fopen("sdmc:/vu_forms.txt", "w")) g_out = f;
++#endif
++    const std::uint64_t rounds = (argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 4ull) * 1000000ull;
++    for (std::uint64_t n = 0; n < rounds; ++n) {
++        const v4u a = numbers(vsplat(any())), b = numbers(a);
++        const v4u high = vmax(a, b), low = vmin(a, b);
++        for (int i = 0; i < 4; ++i) {
++            look("MAX", fp::vu_max(a[i], b[i]), high[i], a[i], b[i]);
++            look("MINI", fp::vu_min(a[i], b[i]), low[i], a[i], b[i]);
++        }
++        look("CLIP", plain_clip(a, b[3]), quick::clip_bits(a, vsplat(b[3])), a[0], b[3]);
++        Vu0Regs r{};
++        Reg128 s;
++        std::memcpy(&s, &a, 16);
++        r.clip = b[0] & 0xFFFFFFu;
++        look("CLIP with the ones before", ((r.clip << 6) | plain_clip(a, b[3])) & 0xFFFFFFu, vclip_value(r, s, b[3]), a[0], b[3]);
++        if ((n & 7u) == 0) every<15>();
++        // in the mode the programs run in
++        u32 want_status = any() & 0xFFFu, status = want_status, q = 0;
++        const u32 want = vu::div_q(want_status, a[0], b[0]);
++        v4u operand{};
++        {
++            VuDaz daz;
++            divide(a[0], b[0], status, q, operand);
++        }
++        const v4u want_operand = vclamp(vsplat(want));
++        look("DIV", want, q, a[0], b[0]);
++        look("the status of DIV", want_status, status, a[0], b[0]);
++        for (int i = 0; i < 4; ++i) look("the operand of DIV", want_operand[i], operand[i], a[0], b[0]);
++    }
++    std::fprintf(g_out, "%llu million rounds, %llu wrong\n", static_cast<unsigned long long>(rounds / 1000000u), static_cast<unsigned long long>(g_wrong));
++#if defined(__SWITCH__)
++    std::fclose(g_out);
++#endif
++    return g_wrong != 0;
++}

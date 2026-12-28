@@ -1,0 +1,853 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 4a0f5cf..80f969a 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -605,7 +605,8 @@ if(PS2_VULKAN AND NOT EMSCRIPTEN)
+     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS runtime/src/gs/gpu/gs.wgsl runtime/src/gs/gpu/hw.wgsl runtime/src/gs/gpu/blit.wgsl runtime/src/gs/gpu/vk/spirv_table.cpp)
+     # hw.wgsl is the hardware rasterizer path (PS2_GS_HW=1, kHwRasterShader); hwdraw*.wgsl and hwcache.wgsl are upstream's card path
+     # (PS2_GPU_HW=1, off by default), built in so gpu.cpp links the same way as with wgpu-native
+-    foreach(shader gs:kGsShader blit:kBlitShader hw:kHwRasterShader hwdraw:kHwShader hwdraw_sync:kHwSyncShader hwcache:kCacheShader)
++    # blit_more.wgsl and hw_more.wgsl go behind blit.wgsl and hw.wgsl: programs added to theirs (deko3d: dksh_more.cpp)
++    foreach(shader gs:kGsShader blit:kBlitShader blit_more:kBlitMoreShader hw:kHwRasterShader hw_more:kHwMoreShader hwdraw:kHwShader hwdraw_sync:kHwSyncShader hwcache:kCacheShader)
+         string(REPLACE ":" ";" pair "${shader}")
+         list(GET pair 0 name)
+         list(GET pair 1 sym)
+@@ -667,6 +668,17 @@ elseif(EMSCRIPTEN OR EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a")
+     add_custom_command(OUTPUT "${PS2_BLIT_WGSL}"
+         COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/runtime/src/gs/gpu/blit.wgsl -DOUT=${PS2_BLIT_WGSL} -DNAME=kBlitShader -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
+         DEPENDS runtime/src/gs/gpu/blit.wgsl cmake/embed.cmake VERBATIM)
++    # blit_more.wgsl and hw_more.wgsl go behind blit.wgsl and hw.wgsl: programs added to theirs
++    set(PS2_MORE_WGSL)
++    foreach(shader blit_more:kBlitMoreShader hw_more:kHwMoreShader)
++        string(REPLACE ":" ";" pair "${shader}")
++        list(GET pair 0 name)
++        list(GET pair 1 sym)
++        add_custom_command(OUTPUT "${CMAKE_BINARY_DIR}/${name}_wgsl.cpp"
++            COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/runtime/src/gs/gpu/${name}.wgsl -DOUT=${CMAKE_BINARY_DIR}/${name}_wgsl.cpp -DNAME=${sym} -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
++            DEPENDS runtime/src/gs/gpu/${name}.wgsl cmake/embed.cmake VERBATIM)
++        list(APPEND PS2_MORE_WGSL "${CMAKE_BINARY_DIR}/${name}_wgsl.cpp")
++    endforeach()
+     # The experimental hardware drawing path (hwdraw*, hwcache*, hwstat*): off unless PS2_GPU_HW=1 is set. The browser build
+     # compiles the three files as empty stubs and embeds none of its shaders.
+     set(PS2_HW_SOURCES runtime/src/gs/gpu/hwdraw.cpp runtime/src/gs/gpu/hwstat.cpp runtime/src/gs/gpu/hwcache.cpp)
+@@ -693,7 +705,7 @@ elseif(EMSCRIPTEN OR EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a")
+         DEPENDS runtime/src/gs/gpu/hw.wgsl cmake/embed.cmake)
+     list(APPEND PS2_HW_SOURCES "${PS2_HWR_WGSL}")
+     if(NOT PS2_PREBUILT)
+-        target_sources(ps2runtime PRIVATE runtime/src/gs/gpu/gpu.cpp runtime/src/gs/gpu/pcsx2tex.cpp runtime/src/gs/gpu/tiles.cpp runtime/src/gs/gpu/d3d11_probe.cpp "${PS2_GS_WGSL}" "${PS2_BLIT_WGSL}" ${PS2_HW_SOURCES})
++        target_sources(ps2runtime PRIVATE runtime/src/gs/gpu/gpu.cpp runtime/src/gs/gpu/pcsx2tex.cpp runtime/src/gs/gpu/tiles.cpp runtime/src/gs/gpu/d3d11_probe.cpp "${PS2_GS_WGSL}" "${PS2_BLIT_WGSL}" ${PS2_MORE_WGSL} ${PS2_HW_SOURCES})
+     endif()
+     target_compile_definitions(ps2runtime ${PS2_API} PS2_GPU)
+     if(EMSCRIPTEN)
+@@ -1380,8 +1392,23 @@ if(PS2_DEKO3D)
+         endif()
+     endforeach()
+     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_deko_shaders} runtime/src/gs/gpu/deko/dksh_table.cpp)
++    # the programs of blit_more.wgsl and hw_more.wgsl are a table of their own (wgsl_dksh.py --more), asked first: it answers for the names it
++    # has and passes the others on to the first table, whose dksh_program gets another name here
++    set(_deko_more runtime/src/gs/gpu/hw_more.wgsl runtime/src/gs/gpu/blit_more.wgsl)
++    foreach(shader IN LISTS _deko_more)
++        get_filename_component(_shader_name "${shader}" NAME)
++        file(READ "${CMAKE_SOURCE_DIR}/${shader}" _shader_text)
++        string(REPLACE "\r" "" _shader_text "${_shader_text}")
++        string(SHA256 _shader_sha "${_shader_text}")
++        file(STRINGS "${CMAKE_SOURCE_DIR}/runtime/src/gs/gpu/dksh_more.cpp" _shader_line REGEX "^// ${_shader_name} sha256 ")
++        if(NOT _shader_line STREQUAL "// ${_shader_name} sha256 ${_shader_sha}")
++            message(FATAL_ERROR "runtime/src/gs/gpu/dksh_more.cpp was not made from this ${_shader_name}: run python scripts/wgsl_dksh.py --more (needs naga-cli and uam)")
++        endif()
++    endforeach()
++    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_deko_more} runtime/src/gs/gpu/dksh_more.cpp)
++    set_source_files_properties(runtime/src/gs/gpu/deko/dksh_table.cpp PROPERTIES COMPILE_DEFINITIONS "dksh_program=dksh_program_first")
+     target_sources(ps2runtime PRIVATE runtime/src/gs/gpu/deko/deko_stage0.cpp runtime/src/gs/gpu/deko/deko_gpu.cpp
+-        runtime/src/gs/gpu/deko/dksh_table.cpp)
++        runtime/src/gs/gpu/deko/dksh_table.cpp runtime/src/gs/gpu/dksh_more.cpp)
+     target_include_directories(ps2runtime PRIVATE runtime/src/gs/gpu/deko)
+     target_compile_definitions(ps2runtime PUBLIC PS2_DEKO3D)
+     target_link_libraries(ps2runtime PUBLIC "${PS2_DEKO3D_LIBRARY}")
+@@ -1444,6 +1471,14 @@ if(PS2_GENERATED)
+         target_sources(ps2run PRIVATE host/crash.cpp)
+     endif()
+     target_link_libraries(ps2run PRIVATE ps2game ps2runtime)
++    # What a port adds to the runner (a launcher, the settings its game keeps): a folder with a port.cmake that adds to the target ps2run,
++    # and a port.hpp whose port::start() host/main.cpp calls.
++    set(PS2_PORT "" CACHE PATH "folder with a port's own part of the runner (port.cmake, port.hpp)")
++    if(PS2_PORT)
++        include("${PS2_PORT}/port.cmake")
++        target_include_directories(ps2run PRIVATE "${PS2_PORT}")
++        target_compile_definitions(ps2run PRIVATE PS2_PORT)
++    endif()
+     if(PS2_GS_PCSX2)
+         ps2_link_pcsx2_gs(ps2run)
+         target_compile_definitions(ps2run PRIVATE PS2_GS_PCSX2)  # host/main.cpp offers it to the runtime; PS2_GS=pcsx2 takes it
+diff --git a/host/main.cpp b/host/main.cpp
+index b2dde6d..5311c5b 100644
+--- a/host/main.cpp
++++ b/host/main.cpp
+@@ -23,6 +23,9 @@ extern "C" void ps2_pgo_start();  // host/switch_crash.cpp
+ #include "switch_clock.hpp"
+ #include "switch_crash.hpp"
+ #include "switch_file.hpp"
++#ifdef PS2_PORT
++#include "port.hpp"
++#endif
+ #ifdef PS2_GS_PCSX2
+ #include "../runtime/src/gs/backend.hpp"
+ #include "../runtime/src/gs/pcsx2/pcsx2_gs.hpp"
+@@ -1371,6 +1374,9 @@ int main(int argc, char **argv) {
+     // The window says which game runs: PS2_WINDOW_TITLE when a launcher sets it, else the disc's serial.
+     if (window && ps2::os::env("PS2_WINDOW_TITLE").empty())
+         if (const std::string serial = disc_serial(program_location); !serial.empty()) ps2::os::set_env("PS2_WINDOW_TITLE", serial);
++#ifdef PS2_PORT
++    if (!port::start(window)) return 0;
++#endif
+     if (window && !open_window(fullscreen)) return 1;
+     if (window) ps2::crash::enter_thread(ps2::crash::Thread::Gpu);  // this thread shows the pictures from now on
+ #ifdef __SWITCH__
+diff --git a/host/window.cpp b/host/window.cpp
+index d552442..df19fbd 100644
+--- a/host/window.cpp
++++ b/host/window.cpp
+@@ -9,6 +9,11 @@
+ #include "stick_map.hpp"
+ 
+ #include "ps2/system.hpp"
++#ifdef PS2_PORT
++#include "menu.hpp"
++#include "port.hpp"
++#include "ui.hpp"
++#endif
+ 
+ #ifdef _WIN32
+ #define NOMINMAX
+@@ -84,6 +89,7 @@
+ #include <cstdlib>
+ #include <string>
+ #include <thread>
++#include <utility>
+ #include <vector>
+ 
+ #include "keymap.hpp"
+@@ -1034,6 +1040,60 @@ bool pad_bind_pressed(SDL_GameController *pad, const keymap::PadBind &bind, std:
+     }
+ }
+ 
++#ifdef PS2_PORT
++unsigned g_port_buttons = 0;  // what is held on all controllers, for the port's menu (port/ui.hpp, Button)
++bool g_port_menu_key = false;  // L3 and R3 went down together
++
++// The port's menu (port/menu.hpp) opens with L3 and R3 together, and the game must get neither of them. So a single one reaches the game
++// only once it has been held for 120 ms without the other, or as a short press when it is let go sooner.
++std::uint16_t port_pad(int port, std::uint16_t pressed, std::uint8_t lx, std::uint8_t ly) {
++    const auto held = [&](bool yes, port::ui::Button button) {
++        if (yes) g_port_buttons |= button;
++    };
++    held((pressed & kUp) || ly < 0x30, port::ui::up);
++    held((pressed & kDown) || ly > 0xD0, port::ui::down);
++    held((pressed & kLeft) || lx < 0x30, port::ui::left);
++    held((pressed & kRight) || lx > 0xD0, port::ui::right);
++#ifdef __SWITCH__
++    // the letters on the buttons count: the Switch's A sits where the PS2 has Circle
++    held(pressed & kCircle, port::ui::accept);
++    held(pressed & kCross, port::ui::back);
++#else
++    held(pressed & kCross, port::ui::accept);
++    held(pressed & kCircle, port::ui::back);
++#endif
++    held(pressed & (kL1 | kL2), port::ui::previous);
++    held(pressed & (kR1 | kR2), port::ui::next);
++    held(pressed & kStart, port::ui::start);
++    static Uint32 since[4][2] = {}, short_until[4][2] = {};
++    static bool both[4] = {};
++    constexpr std::uint16_t kSticks[2] = {kL3, kR3};
++    const Uint32 now = SDL_GetTicks();
++    if ((pressed & kL3) && (pressed & kR3) && !both[port]) both[port] = g_port_menu_key = true;
++    std::uint16_t out = pressed & ~(kL3 | kR3);
++    for (int i = 0; i < 2; ++i) {
++        if (pressed & kSticks[i]) {
++            if (!since[port][i]) since[port][i] = now ? now : 1;
++            if (!both[port] && now - since[port][i] >= 120) out |= kSticks[i];
++        } else {
++            if (since[port][i] && !both[port] && now - since[port][i] < 120) short_until[port][i] = now + 80;
++            since[port][i] = 0;
++        }
++        if (static_cast<Sint32>(short_until[port][i] - now) > 0) out |= kSticks[i];
++    }
++    if (!(pressed & (kL3 | kR3))) both[port] = false;
++    return out;
++}
++#endif
++
++// A menu is over the game: the game waits, and its controllers are silent.
++bool menu_open() {
++#ifdef PS2_PORT
++    if (port::menu_is_open()) return true;
++#endif
++    return g_menu.is_open();
++}
++
+ void poll_port(int port) {
+     static bool plugged[4] = {};
+     SDL_GameController *pad = g_pads[port];
+@@ -1104,7 +1164,10 @@ void poll_port(int port) {
+             if (hat & SDL_HAT_RIGHT) pressed |= kRight;
+         }
+     }
+-    if (g_menu.is_open()) g_block_input[port] = true;
++#ifdef PS2_PORT
++    pressed = port_pad(port, pressed, lx, ly);
++#endif
++    if (menu_open()) g_block_input[port] = true;
+     if (g_block_input[port]) {
+         if (!pressed) g_block_input[port] = false;  // all let go: from the next pass on the game gets this port again
+         pressed = 0;
+@@ -1314,7 +1377,75 @@ void menu_show_again() {
+     SDL_RenderPresent(g_renderer);
+ }
+ 
++#ifdef PS2_PORT
++void open_port_menu(const char *why) {
++    if (menu_open()) return;
++    port::open_menu();
++    g_menu_opened_ticks = SDL_GetTicks();
++    g_menu_hold.store(true, std::memory_order_release);
++    std::fprintf(stderr, "[menu] the menu opens (%s) at frame %llu; the game waits\n", why, static_cast<unsigned long long>(ps2::frames_run()));
++}
++
++void close_port_menu() {
++    if (!port::menu_is_open()) return;
++    port::close_menu();
++    for (bool &blocked : g_block_input) blocked = true;
++    std::fprintf(stderr, "[menu] the menu closes after %.1f s; the game goes on\n", (SDL_GetTicks() - g_menu_opened_ticks) / 1000.0);
++    g_menu_hold.store(false, std::memory_order_release);
++}
++
++// Once in every pass of poll(), after the controllers were read.
++void port_menu() {
++    const std::uint64_t now = SDL_GetTicks64();
++    if (std::exchange(g_port_menu_key, false)) {
++        if (port::menu_is_open()) close_port_menu();
++        else open_port_menu("L3 and R3");
++    }
++    const port::Wish wish = port::menu_buttons(std::exchange(g_port_buttons, 0u), now);
++    if (wish != port::Wish::none) close_port_menu();
++    if (wish == port::Wish::quick_save) ps2::quick_request(ps2::QuickKey::save);
++    if (wish == port::Wish::quick_load) ps2::quick_request(ps2::QuickKey::load);
++    if (wish == port::Wish::quit) {
++        SDL_Event quit{};
++        quit.type = SDL_QUIT;
++        SDL_PushEvent(&quit);
++    }
++    // the speed, once a second: vertical blanks the game ran, and new pictures it showed
++    static std::uint64_t since = now, blanks = ps2::frames_run(), pictures = ps2::pictures_shown();
++    if (menu_open()) {
++        since = now;
++        blanks = ps2::frames_run();
++        pictures = ps2::pictures_shown();
++    } else if (now - since >= 1000) {
++        const double seconds = static_cast<double>(now - since) / 1000.0;
++        const std::uint64_t b = ps2::frames_run(), p = ps2::pictures_shown();
++        port::menu_speed(static_cast<double>(b - blanks) / seconds, static_cast<double>(p - pictures) / seconds);
++        since = now;
++        blanks = b;
++        pictures = p;
++    }
++#ifdef PS2_GPU
++    static int again = 0;
++    bool changed = false;
++    const port::Panel panel = port::menu_panel(now, changed);
++    if (changed && g_gpu_present && !g_overlay_on) {
++        ps2::gs::gpu::set_overlay(panel.rgba, static_cast<std::uint32_t>(panel.width), static_cast<std::uint32_t>(panel.height), static_cast<std::uint32_t>(panel.x),
++                                  static_cast<std::uint32_t>(panel.y));
++        again = 3;
++    }
++    if (again > 0) {  // the game sends no new pictures while it waits, and an emulator may show one only once the next is there
++        --again;
++        g_menu_redraw = g_menu_redraw || menu_open();
++    }
++#endif
++}
++#endif
++
+ void open_menu(const char *why) {
++#if defined(PS2_PORT) && defined(__SWITCH__)
++    open_port_menu(why);  // the quick menu is made for a keyboard and a mouse
++    return;
++#endif
+     if (g_menu.is_open()) return;
+     reload_keys_if_changed();
+     g_note_text.clear();
+@@ -1496,7 +1627,11 @@ void audio_callback(void *, Uint8 *stream, int length);
+ // How loud it should be now. Silence is still sound that the device takes, so the game's speed does not notice a mute.
+ float wanted_gain() {
+     const bool away = g_keys.mute_background && !(g_window && (SDL_GetWindowFlags(g_window) & SDL_WINDOW_INPUT_FOCUS));
++#ifdef PS2_PORT
++    return g_keys.mute || away ? 0.0f : ps2sound::volume_gain(g_keys.volume * port::volume() / 100);
++#else
+     return g_keys.mute || away ? 0.0f : ps2sound::volume_gain(g_keys.volume);
++#endif
+ }
+ 
+ void list_sound_devices() {
+@@ -1982,6 +2117,9 @@ void show_notice() {
+         }
+         g_notice_text = n.text;
+         g_notice_until = SDL_GetTicks() + (n.kind == 0 ? 5000u : 6000u);
++#ifdef PS2_PORT
++        port::menu_news(n.text, SDL_GetTicks64());
++#endif
+         if (g_note_wanted && n.kind > 0) {  // the answer to a save or load that the menu asked for: shown over the picture for a moment
+             g_note_wanted = false;
+             if (!g_menu.is_open()) {
+@@ -2046,6 +2184,9 @@ void poll() {
+             ps2::flush_memory_card();  // right away: a save made a moment ago must not wait for the emulation to wind down
+             ps2::halt("window closed");
+             close_menu("the window was closed");  // a game that waits for the menu must go on to see the halt
++#ifdef PS2_PORT
++            close_port_menu();
++#endif
+         }
+         if (e.type == SDL_AUDIODEVICEADDED || e.type == SDL_AUDIODEVICEREMOVED) {
+             if (e.adevice.iscapture) ps2host::mic_device_event(e.type == SDL_AUDIODEVICEADDED, e.adevice.which);
+@@ -2111,6 +2252,9 @@ void poll() {
+     const auto after_events = ps2::hitch::on() ? ps2::hitch::Clock::now() : ps2::hitch::Clock::time_point{};
+     for (int port = 0; port < ps2::pad_count(); ++port) poll_port(port);
+     show_notice();
++#ifdef PS2_PORT
++    port_menu();
++#endif
+     g_gain.set(wanted_gain());  // (the window may have come to the front or left it)
+     if (g_menu_redraw) menu_show_again();
+     if (ps2::hitch::on() && ps2::hitch::ms_since(after_events) > ps2::hitch::threshold_ms() / 3)
+@@ -2173,8 +2317,8 @@ bool no_limit() {
+ // that takes its sound in large blocks (wireless headsets over WASAPI) then makes the frames uneven: seven of 20 ms, one of 30 ms, one
+ // of 3 ms, about six times a second (measured with Urban Reign and a Corsair HS80), which shows as judder in every camera pan even
+ // at a steady 50 fps. By default the clock paces the game instead, one frame every 1/50 or 1/60 s, and the sound only steers that
+-// clock: frames up to 1% longer while more sound than kSteerMs is waiting, up to 1% shorter while less. The sound stretcher still
+-// covers a game that runs slow.
++// clock: frames up to kSteerMost longer while more sound than kSteerMs is waiting, up to as much shorter while less. The sound stretcher
++// still covers a game that runs slow.
+ bool audio_paced() {
+     static const bool on = ps2::os::env("PS2_PACE") == "audio";
+     return on;
+@@ -2182,6 +2326,8 @@ bool audio_paced() {
+ 
+ constexpr double kSteerMs = 90.0;  // the sound the clock-paced game keeps waiting for the device: enough that a device taking large blocks does not dip it under the stretcher's gap guard (~45 ms with a 20 ms frame), which would stretch the sound for no reason
+ 
++constexpr double kSteerMost = 0.005;  // half a percent: a sound device's clock is off by far less than that, and the game's speed stays at 100% for the eye and the ear
++
+ // Waits until the performance counter reaches `target`: sleeps while more than 2 ms are left, then spins, for a frame edge within
+ // a few microseconds (SDL_Delay alone wakes up to a millisecond late, which is the unevenness this is meant to remove).
+ void wait_until(std::uint64_t target) {
+@@ -2198,8 +2344,24 @@ void wait_until(std::uint64_t target) {
+ // Ends a frame on the clock. A game that draws every second frame alternates a long frame and a short one; the time the long one ran over
+ // is owed by the short one, so what counts is the end of the frame before as it was planned, not as it came. Counting from "now" after
+ // every late frame made the short ones wait in full, and a scene of 32 + 3 ms ran at 41 frames a second instead of 57. What can be
+-// owed is limited to kOweFrames, so a load or a hitch is not followed by a rush.
+-constexpr std::uint64_t kOweFrames = 4;
++// owed is limited to kOweFrames, so a load or a hitch is not followed by a rush: one frame covers the long and the short one of such a
++// pair, and a second never has more than one frame above the console's 59.94.
++constexpr std::uint64_t kOweFrames = 1;
++#ifdef PS2_PORT
++// With "Hold full speed" (port/pages.cpp) the time owed is paid by the game itself: its next picture comes one refresh later, or two, and a refresh in which the game
++// waits costs the host next to nothing. So a place that is too much for the host shows fewer pictures at the console's speed instead of running in slow motion. Up to two frames may then be owed
++// until the game comes to a new picture; what a longer stop took (a load) is forgotten.
++void hold_speed(std::uint64_t now, std::uint64_t period) {
++    if (now > g_last + 3 * period) g_last = now;
++    else if (now > g_last + 2 * period) g_last = now - 2 * period;
++    // The game works on a picture in one refresh and waits in the next, and it shows the picture between the two, when the costly one was just over and the cheap one has
++    // not made up for it yet. So the lesser of the last two counts.
++    static double before = 0.0;
++    const double late = now > g_last ? static_cast<double>(now - g_last) / static_cast<double>(period) : 0.0, least = std::min(late, before);
++    before = late;
++    ps2::spare_refreshes(least > 1.5 ? 2 : least > 0.6 ? 1 : 0);
++}
++#endif
+ void pace_by_clock(std::uint64_t period) {
+     const std::uint64_t now = SDL_GetPerformanceCounter();
+     if (!g_last) {
+@@ -2207,7 +2369,11 @@ void pace_by_clock(std::uint64_t period) {
+         return;
+     }
+     g_last += period;
+-    if (now > g_last + kOweFrames * period) g_last = now - kOweFrames * period;
++#ifdef PS2_PORT
++    if (port::holds_speed()) hold_speed(now, period);
++    else
++#endif
++        if (now > g_last + kOweFrames * period) g_last = now - kOweFrames * period;
+     wait_until(g_last);
+ }
+ 
+@@ -2219,7 +2385,7 @@ void pace() {
+         g_pipe->frame(audio_seconds());
+         const double started = audio_seconds();
+         const double frequency = static_cast<double>(SDL_GetPerformanceFrequency());
+-        const double steer = std::clamp((g_pipe->queued_ms() - kSteerMs) / kSteerMs * 0.02, -0.01, 0.01);
++        const double steer = std::clamp((g_pipe->queued_ms() - kSteerMs) / kSteerMs * 0.02, -kSteerMost, kSteerMost);
+         const auto period = static_cast<std::uint64_t>(frequency / (ps2::g_options.pal ? 50.0 : 60000.0 / 1001.0) * (1.0 + steer));
+         pace_by_clock(period);
+         // a device that takes far less than the game makes (or none at all) must still hold the game: the old wait, as a ceiling
+@@ -2364,17 +2530,20 @@ struct WaitLog {
+     std::uint64_t seen_polls = 0;
+     static double ms(Clock::time_point from) { return std::chrono::duration<double, std::milli>(Clock::now() - from).count(); }
+     double seen_vu = 0;
+-    std::uint64_t seen_interpreted = 0;
++    std::uint64_t seen_interpreted = 0, seen_pictures = 0, seen_spared = 0;
+     void emulation_frame() {
+         shown.store(g_shown_ms.load());
+         if (++frames < 60) return;
+         const double seconds = std::chrono::duration<double>(Clock::now() - since).count();
+         std::fprintf(stderr,
+                      "[waits] %.1f frames/s; emulation thread per frame: waiting for the window thread %.2f ms, for the sound %.2f ms; window thread per "
+-                     "second: rendering %.0f ms (showing the picture %.0f ms), polling %.0f ms in %.0f calls, no work %.0f ms; vector unit thread idle %.0f ms; VU1 programs interpreted %.0f a second\n",
++                     "second: rendering %.0f ms (showing the picture %.0f ms), polling %.0f ms in %.0f calls, no work %.0f ms; vector unit thread idle %.0f ms; VU1 programs interpreted %.0f a second; new pictures %.1f a second, the game held for %.1f refreshes\n",
+                      frames / seconds, post / frames, sound / frames, (working.load() - seen_working) / seconds, (shown.load() - seen_shown) / seconds,
+                      (polled.load() - seen_polled) / seconds, static_cast<double>(polls.load() - seen_polls) / seconds, (idle.load() - seen_idle) / seconds,
+-                     (ps2::vu_thread_idle_ms() - seen_vu) / seconds, static_cast<double>(ps2::vu1_interpreted_calls() - seen_interpreted) / seconds);
++                     (ps2::vu_thread_idle_ms() - seen_vu) / seconds, static_cast<double>(ps2::vu1_interpreted_calls() - seen_interpreted) / seconds,
++                     static_cast<double>(ps2::pictures_shown() - seen_pictures) / seconds, static_cast<double>(ps2::refreshes_spared() - seen_spared) / seconds);
++        seen_pictures = ps2::pictures_shown();
++        seen_spared = ps2::refreshes_spared();
+         seen_interpreted = ps2::vu1_interpreted_calls();
+         seen_vu = ps2::vu_thread_idle_ms();
+         since = Clock::now();
+@@ -2432,9 +2601,9 @@ void on_vblank() {
+     present();
+     pace();
+     if (frame_log().file) frame_log().frame(0.0, 0.0, queued_ms());
+-    if (g_menu.is_open()) {  // the quick menu: this thread is the window's too, so it answers the window while the game waits
++    if (menu_open()) {  // the quick menu: this thread is the window's too, so it answers the window while the game waits
+         const double since = audio_seconds();
+-        while (g_menu.is_open()) {
++        while (menu_open()) {
+             poll();
+             SDL_Delay(10);
+         }
+@@ -2812,6 +2981,9 @@ bool open_window(bool fullscreen) {
+     g_notice_until = SDL_GetTicks() + 30000;
+     refresh_title();
+     apply_mouse_mode();
++#ifdef PS2_PORT
++    port::apply_settings();  // the player's settings.ini over what keys.ini and the switches said
++#endif
+     return true;
+ }
+ 
+diff --git a/runtime/include/ps2/os.hpp b/runtime/include/ps2/os.hpp
+index a6ef62f..8a818f6 100644
+--- a/runtime/include/ps2/os.hpp
++++ b/runtime/include/ps2/os.hpp
+@@ -167,7 +167,10 @@ inline bool set_env(const char *name, const std::string &value) {
+ // MoveFileExW with MOVEFILE_REPLACE_EXISTING and MOVEFILE_WRITE_THROUGH, elsewhere rename() and then a sync of the folder. Without
+ // that last part a power cut a moment after the move can bring back the old file, or on some file systems a file of zeros.
+ // Returns false (and why, if asked) when the move did not happen. Defined in runtime/src/os.cpp.
++// The Switch's file system has no such step; there it takes three, and finish_replace() must come before a file replaced this way is read: it completes a move that was
++// cut off in the middle (nothing to do on the other systems).
+ bool move_replacing(const std::string &from, const std::string &to, std::string *why = nullptr);
++void finish_replace(const std::string &target);
+ 
+ // Holds a lock file for as long as this object lives (in practice: the whole run), so that two runs of the program never use the
+ // same memory card at the same time; each would write its own card over the other's saves. On Windows the file is opened with no
+@@ -218,9 +221,14 @@ inline bool replace_file(const std::string &target, const void *data, std::size_
+     static const bool cut = !env("PS2_TEST_CUT_BEFORE_RENAME").empty();
+     if (cut) std::_Exit(3);
+     // On Windows a virus scanner often opens a file that was just written for a moment, and the rename then fails with "the file
+-    // is used by another process" (seen with a 45 MB save state); it is tried again for up to a second.
++    // is used by another process" (seen with a 45 MB save state); it is tried again for up to a second. Elsewhere the reason stays.
++#ifdef _WIN32
++    constexpr int kAttempts = 20;
++#else
++    constexpr int kAttempts = 2;
++#endif
+     std::string failed;
+-    for (int attempt = 0; attempt < 20; ++attempt) {
++    for (int attempt = 0; attempt < kAttempts; ++attempt) {
+         if (attempt) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+         if (move_replacing(temp, target, &failed)) return true;
+     }
+diff --git a/runtime/include/ps2/pace.hpp b/runtime/include/ps2/pace.hpp
+index 5774023..333f56d 100644
+--- a/runtime/include/ps2/pace.hpp
++++ b/runtime/include/ps2/pace.hpp
+@@ -146,6 +146,39 @@ inline constexpr std::uint64_t kFilmRefreshes = 4;
+ // apart at the least) and does not count.
+ inline constexpr std::uint64_t kLoadRefreshes = 4;
+ 
++// A host that cannot keep up (kernel::spare_refreshes): a picture that comes some refreshes later than it would, so that the host has the time of an idle refresh to
++// catch up. The game's thread is held when it has shown its last picture. How long that must be depends on the game: one that has its next picture ready within a
++// refresh and then waits for the second one would only wait less after a hold of one. So the thread goes on `lead` refreshes before the picture is due, and what came
++// of it corrects `lead`.
++struct Spare {
++    int wanted = 0;           // how many refreshes later the next picture may come
++    int usual = 2;            // refreshes between two pictures without a hold
++    int lead = 1;
++    std::uint64_t total = 0;  // refreshes asked for in all
++    std::uint64_t last = 0;   // the refresh of the last picture
++    int due = 0;              // the picture being made was held to come so many refreshes after the last one, 0: not held
++    int good = 0;             // held pictures in a row that came when they should with a lead above 1
++
++    // A new picture at refresh `frame`. Returns the refresh until which the thread is held, 0: not held.
++    std::uint64_t picture(std::uint64_t frame) {
++        const std::uint64_t gap = frame - last;
++        if (!gap) return 0;  // the same picture (both circuits)
++        last = frame;
++        if (due) {
++            if (gap > static_cast<std::uint64_t>(due) && lead < usual) ++lead, good = 0;
++            else if (lead > 1 && ++good >= 20) --lead, good = 0;
++        } else if (gap <= 4) {
++            usual = static_cast<int>(gap);
++        }
++        due = 0;
++        if (!wanted) return 0;
++        due = usual + wanted;
++        total += static_cast<std::uint64_t>(wanted);
++        wanted = 0;
++        return frame + static_cast<std::uint64_t>(due - lead);
++    }
++};
++
+ // The rule of the hold, fed with the refresh count (vertical blanks since power-on) at every new picture.
+ struct Hold {
+     int every = 1;              // refreshes per picture the game is held to; 1 = off (or at most one, with `cap`)
+diff --git a/runtime/include/ps2/system.hpp b/runtime/include/ps2/system.hpp
+index 793ab78..7943fcc 100644
+--- a/runtime/include/ps2/system.hpp
++++ b/runtime/include/ps2/system.hpp
+@@ -71,6 +71,9 @@ struct Options {
+     std::vector<Patch> wide_patches;
+     std::function<void()> on_vblank;
+     std::function<void()> before_latch;  // sample the window immediately before the committed input latch
++    // For a port that adds to the runner (CMake: PS2_PORT). Both run on the emulation thread, never on a predicted frame.
++    std::function<void()> on_picture;                    // at every vertical blank, before the game's words for the picture are written
++    std::function<void(std::uint32_t pc)> on_probe;      // in front of an instruction given to eerecomp with --probes; without it the registers go to the log
+     // Called about every 20 ms by the game's own thread while it waits for something long (a live translation, ee_live.cpp). Set by a window run
+     // that has the game on the window thread (--frames-dir, PS2_ONE_THREAD): that thread must go on taking window messages, or Windows marks the
+     // window "not responding" after 5 s and ends the program when the player closes it (no crash line: nothing crashed). Empty when the window has a thread of its own.
+@@ -204,6 +207,9 @@ bool widescreen_wanted();
+ double gpu_busy_ms();
+ void browser_yield();
+ std::uint64_t frames_run();
++void spare_refreshes(int refreshes);  // the host is late: the game's next picture may take so many refreshes longer (kernel.hpp)
++std::uint64_t refreshes_spared();     // how many it has been so far
++std::uint64_t pictures_shown();  // how often the game has shown a new picture (changed the buffer the TV shows)
+ std::uint64_t primitives_drawn();
+ // pad 0 is the first controller port, pad 1 the second, which starts unplugged. With PS2_MULTITAP=1, pad_count() is 4 and the
+ // pads fill the first port's four multitap slots; pad 1 also answers the second port's first slot.
+diff --git a/runtime/src/dispatch.cpp b/runtime/src/dispatch.cpp
+index 11d63fa..5a3e355 100644
+--- a/runtime/src/dispatch.cpp
++++ b/runtime/src/dispatch.cpp
+@@ -750,6 +750,10 @@ void stop(Cpu &c, std::uint32_t pc, const char *what) {
+ }
+ 
+ void probe(Cpu &c, std::uint32_t pc) {
++    if (g_options.on_probe) {
++        if (!snapshot::speculating()) g_options.on_probe(pc);
++        return;
++    }
+     std::fprintf(stderr, "[probe] 0x%08X a0 %08X a1 %08X a2 %08X a3 %08X ra %08X v0 %08X\n", pc, c.r[4].w[0], c.r[5].w[0], c.r[6].w[0],
+                  c.r[7].w[0], c.r[31].w[0], c.r[2].w[0]);
+ }
+diff --git a/runtime/src/iop/sio2.cpp b/runtime/src/iop/sio2.cpp
+index 26159a5..60f001b 100644
+--- a/runtime/src/iop/sio2.cpp
++++ b/runtime/src/iop/sio2.cpp
+@@ -573,6 +573,7 @@ void load_card() {
+     }
+     std::vector<std::uint8_t> data;
+     c.file = named;
++    os::finish_replace(named);
+     CardFile got = read_card_file(named, data, why);
+     const bool has_backups = !list_backups(named).empty();
+     if ((got == CardFile::damaged && (has_backups || data.size() == kCardBytes)) || (got == CardFile::empty && has_backups)) {
+diff --git a/runtime/src/kernel.cpp b/runtime/src/kernel.cpp
+index 2baf208..c3ae176 100644
+--- a/runtime/src/kernel.cpp
++++ b/runtime/src/kernel.cpp
+@@ -167,6 +167,8 @@ bool g_pace_busy_on = false;
+ std::uint64_t g_pace_vblank = 0;
+ std::uint64_t g_copy_where[4] = {};  // in the running thread, in an interrupt handler, while no thread ran, at the vertical blank
+ std::uint64_t g_pace_asked = 0;
++pace::Spare g_spare;                                    // the host is late (spare_refreshes)
++std::uint64_t g_film_refresh = 0, g_film_commands = 0;  // when the video decoder last had work
+ pace::Count g_vif1_count;  // refreshes in which a VIF1 transfer ended (a drawing list the game sent): the frames the game itself submits, whatever the sign says
+ 
+ template <typename Map>
+@@ -818,6 +820,12 @@ void on_vblank_start() {
+     ++g_pace_count.refreshes;
+     g_pace_vblank = frame_count();
+     if (g_pace_busy_on) [[unlikely]] g_pace_busy.refresh();
++    if (const std::uint64_t commands = ipu::decode_commands(); commands != g_film_commands) g_film_commands = commands, g_film_refresh = frame_count();
++    static const std::uint64_t spare_every = [] {  // PS2_SPARE_EVERY=<n>: every n-th refresh asks for a held one, to try it without a slow host
++        const char *const text = std::getenv("PS2_SPARE_EVERY");
++        return text ? std::strtoull(text, nullptr, 10) : 0;
++    }();
++    if (spare_every && frame_count() % spare_every == 0) [[unlikely]] g_spare.wanted = 1;
+     static const bool trace_film = std::getenv("PS2_TRACE_DISPLAY") != nullptr;
+     if (g_pace_set.on() || trace_film) [[unlikely]] {  // a film is playing while the video decoder is given work: no hold (pace.hpp, kFilmRefreshes)
+         const std::uint64_t decoded = ipu::decode_commands();
+@@ -879,8 +887,16 @@ void pace_picture(bool lead) {
+     g_pace_count.picture(frame);
+     if (!lead) g_pace_count.again = again;  // the other circuit's change for the same picture
+     if (g_pace_set.on() && g_pace_set.sign == pace::Sign::flip && (lead || !g_pace.cap)) pace_hold(g_pace.picture(frame));
++    if (lead && !g_pace_set.on() && !g_pace_until) {
++        // a film's pictures belong to its sound, and its player is not a game that moves by the time: it is left alone
++        if (g_film_refresh && frame <= g_film_refresh + pace::kFilmRefreshes) g_spare.wanted = 0;
++        pace_hold(g_spare.picture(frame));
++    }
+ }
+ 
++void spare_refreshes(int n) { g_spare.wanted = n; }
++std::uint64_t refreshes_spared() { return g_spare.total; }
++
+ // A sign in a refresh whose vertical blank the kernel has not seen yet comes from the vertical blank's own work before it (system.cpp
+ // vblank: PATH1's FRAME writes of a game that sends no PATH1 SIGNAL are handed on there, refreshes after VU1 drew them). Holding on it
+ // cannot keep an even pace (the game has drawn on since: holds at the wrong refreshes, gaps of 1 and 5), so it is counted, not held.
+diff --git a/runtime/src/kernel.hpp b/runtime/src/kernel.hpp
+index df498fd..79c4a25 100644
+--- a/runtime/src/kernel.hpp
++++ b/runtime/src/kernel.hpp
+@@ -62,6 +62,10 @@ pace::Setting pace_setting();
+ void pace_picture(bool lead);
+ void pace_copy();
+ void pace_report();
++// The host cannot keep up: the game's next picture may come `n` refreshes later than it would (0: no change), as if it had taken the game that much longer
++// (pace::Spare). That is what a busy place does on a PS2 too: a game that moves by the time that passed keeps its speed and shows fewer pictures.
++void spare_refreshes(int n);
++std::uint64_t refreshes_spared();
+ // The running totals behind it: refreshes in which the shown buffer changed, refreshes, and refreshes in which the game drew into the
+ // shown buffer (the PS2_WAIT_STATS line uses them).
+ std::uint64_t pace_pictures();
+diff --git a/runtime/src/os.cpp b/runtime/src/os.cpp
+index c18dfda..c6f02fc 100644
+--- a/runtime/src/os.cpp
++++ b/runtime/src/os.cpp
+@@ -34,6 +34,52 @@ std::string system_message(DWORD code) {
+ 
+ }
+ 
++#ifdef __SWITCH__
++// The console's file system does not move a file over another one ("File exists"). So the old file goes aside first, the new one takes its name, and then the old one is
++// deleted. finish_replace() below repairs what a power cut in between leaves: the name missing, with both files whole beside it.
++static std::filesystem::path aside_name(const std::string &to) { return path(to + ".replaced"); }
++
++bool move_replacing(const std::string &from, const std::string &to, std::string *why) {
++    namespace fs = std::filesystem;
++    const fs::path source = path(from), target = path(to), aside = aside_name(to);
++    std::error_code error, ignored;
++    fs::rename(source, target, error);
++    if (!error) return true;  // there was none
++    if (fs::exists(target, ignored)) {
++        fs::remove(aside, ignored);
++        fs::rename(target, aside, error);
++        if (!error) {
++            fs::rename(source, target, error);
++            if (!error) {
++                fs::remove(aside, ignored);
++                return true;
++            }
++            fs::rename(aside, target, ignored);  // as it was
++        }
++    }
++    if (why) *why = error.message();
++    return false;
++}
++
++void finish_replace(const std::string &target) {
++    namespace fs = std::filesystem;
++    const fs::path file = path(target), aside = aside_name(target), temp = path(target + ".tmp");
++    std::error_code error;
++    if (!fs::exists(aside, error)) return;
++    if (!fs::exists(file, error)) {
++        // the new file was forced to the disk before the old one went aside, so it is whole
++        fs::rename(temp, file, error);
++        if (error) {
++            fs::rename(aside, file, error);
++            return;
++        }
++        std::fprintf(stderr, "[os] %s was being replaced when the last run was cut off: the new file is used\n", target.c_str());
++    }
++    fs::remove(aside, error);
++}
++#else
++void finish_replace(const std::string &) {}
++
+ bool move_replacing(const std::string &from, const std::string &to, std::string *why) {
+ #ifdef _WIN32
+     // MOVEFILE_WRITE_THROUGH: the call returns once the move is on the disk, not just in the system's cache
+@@ -47,7 +93,7 @@ bool move_replacing(const std::string &from, const std::string &to, std::string
+         if (why) *why = error.message();
+         return false;
+     }
+-#if !defined(__EMSCRIPTEN__) && !defined(__SWITCH__)
++#if !defined(__EMSCRIPTEN__)
+     // the new name is part of the folder, so the folder is synced too (a file's own fsync does not cover its name)
+     std::filesystem::path folder = path(to).parent_path();
+     if (folder.empty()) folder = ".";
+@@ -60,6 +106,7 @@ bool move_replacing(const std::string &from, const std::string &to, std::string
+     return true;
+ #endif
+ }
++#endif
+ 
+ bool FileLock::take(const std::string &file, bool &busy, std::string &why) {
+     release();
+diff --git a/runtime/src/quick_keys.inc b/runtime/src/quick_keys.inc
+index 7ea5900..7772b4a 100644
+--- a/runtime/src/quick_keys.inc
++++ b/runtime/src/quick_keys.inc
+@@ -605,7 +605,7 @@ void save() {
+         [[fallthrough]];
+     case Serialized::failed:
+         g_tries[0] = 0;
+-        notice(4, "Could not save (F5): " + why);
++        notice(4, "Could not save: " + why);
+         return;
+     case Serialized::done: break;
+     }
+@@ -618,13 +618,13 @@ void save() {
+     worker().post([file, bytes = std::move(w.out), card = std::move(card), has_card]() {
+         std::string why;
+         if (!write_whole(file, bytes.data(), bytes.size(), why)) {
+-            notice(4, "Could not save (F5): " + why);
++            notice(4, "Could not save: " + why);
+             return;
+         }
+         if (has_card && !write_whole(with_suffix(file, ".ps2"), card.data(), card.size(), why)) std::fprintf(stderr, "[keys] the card copy was not written: %s\n", why.c_str());
+         prune();
+         std::fprintf(stderr, "[state] quick save %s (%s)\n", os::utf8(file).c_str(), megabytes(bytes.size()).c_str());
+-        notice(1, "Saved (F5)");
++        notice(1, "Saved");
+     });
+ }
+ 
+@@ -633,7 +633,7 @@ void load() {
+     worker().drain(10000);  // a save made a moment ago must be in the folder
+     const std::vector<fs::path> all = quick_states();
+     if (all.empty()) {
+-        notice(4, "No quick save yet. Press F5 to make one.");
++        notice(4, "No quick save yet.");
+         return;
+     }
+     const fs::path file = all.back();
+@@ -671,7 +671,7 @@ void load() {
+     record_for_state(file, CardAt::own);  // a new recording from this state; the card is the one in use now, not the copy beside the state
+     std::fprintf(stderr, "[state] quick load %s (frame %llu)\n", os::utf8(file).c_str(), static_cast<unsigned long long>(g_frames));
+     const std::string note = card_note(file);
+-    notice(2, note.empty() ? "Loaded (F8)" : "Loaded (F8) - " + note);
++    notice(2, note.empty() ? "Loaded" : "Loaded - " + note);
+ }
+ 
+ // ---- the picture of a report ----
+@@ -1116,10 +1116,10 @@ bool replay_begin() {
+ 
+ void quick_request(QuickKey key) {
+     unsigned bit = quick::kSave;
+-    const char *text = "Saving (F5)...";
++    const char *text = "Saving...";
+     if (key == QuickKey::load) {
+         bit = quick::kLoad;
+-        text = "Loading (F8)...";
++        text = "Loading...";
+     } else if (key == QuickKey::renderer) {
+         bit = quick::kRenderer;
+         text = "Changing the renderer...";
+diff --git a/runtime/src/system.cpp b/runtime/src/system.cpp
+index fff205e..60afcb3 100644
+--- a/runtime/src/system.cpp
++++ b/runtime/src/system.cpp
+@@ -515,6 +515,7 @@ void vblank() {
+     }
+     report_load();
+     time_frames();
++    if (g_options.on_picture) g_options.on_picture();
+     if (g_options.before_latch) g_options.before_latch();
+     apply_presses();
+     latch_pads();
+@@ -1470,13 +1471,14 @@ void thread_tune(Who who) {
+     // VU compiled bodies already carry FPCR.FZ|RMode=3 per program (vu_ops.hpp, kMxcsrVu); this covers the
+     // emulation thread and VU interpreter paths, and keeps denormal microcode traps out of untested games.
+     // There is no switch for it (PS2_THREAD_FZ=0 was one): vu::v4 (ps2/vu.hpp) leaves the flushing to it.
++    // The emulation thread also rounds toward zero (RMode 3), as the float unit and the vector unit of the console do: the runs of float
++    // instructions (fp::ee::run, ps2/fpu.hpp) are only right with it. The model in fpu.hpp works with integers, or with doubles that keep
++    // far more places than it takes from them, so it does not care.
+     if (who != Who::Render) {
+-        {
+-            unsigned long v;
+-            __asm__ __volatile__("mrs %0, fpcr" : "=r"(v));
+-            __asm__ __volatile__("msr fpcr, %0" : : "r"(v | (1ul << 24)));
+-            std::fprintf(stderr, "[fz] FPCR.FZ set on the %s thread\n", who == Who::Vu ? "vector-unit" : "emulation");
+-        }
++        unsigned long v;
++        __asm__ __volatile__("mrs %0, fpcr" : "=r"(v));
++        __asm__ __volatile__("msr fpcr, %0" : : "r"(v | (1ul << 24) | (who == Who::Emulation ? 3ul << 22 : 0ul)));
++        std::fprintf(stderr, "[fz] FPCR.FZ set on the %s\n", who == Who::Vu ? "vector-unit thread" : "emulation thread, with rounding toward zero");
+     }
+ #endif
+ }
+@@ -2005,6 +2007,9 @@ void browser_yield() {}
+ #endif
+ 
+ std::uint64_t frames_run() { return g_frames; }
++std::uint64_t pictures_shown() { return kernel::pace_pictures(); }
++void spare_refreshes(int refreshes) { kernel::spare_refreshes(refreshes); }
++std::uint64_t refreshes_spared() { return kernel::refreshes_spared(); }
+ std::uint64_t primitives_drawn() { return gs::primitives_drawn(); }
+ // The host's pads: two controller ports, or four slots when PS2_MULTITAP=1 (the second pair fills the first port's multitap).
+ int pad_count() { return iop::sio2::multitap_enabled() ? kPads : 2; }
+diff --git a/tests/pace.cpp b/tests/pace.cpp
+index 71214f1..f627f6e 100644
+--- a/tests/pace.cpp
++++ b/tests/pace.cpp
+@@ -3,6 +3,7 @@
+ // next picture there; a hold makes it go on only at the vertical blank the rule names.
+ #include "ps2/pace.hpp"
+ 
++#include <algorithm>
+ #include <cmath>
+ #include <cstdio>
+ #include <vector>
+@@ -122,6 +123,43 @@ int main() {
+         check(after, "film: after it, every second refresh again");
+     }
+ 
++    // A slow host (pace::Spare): a game that shows at most one picture every `limit` refreshes and works for `work` of them on each. Every tenth picture is asked to come
++    // `later` refreshes later; the gaps of those pictures, in order.
++    const auto spare = [](int limit, double work, int later, int count) {
++        ps2::pace::Spare s;
++        std::vector<std::uint64_t> asked;
++        std::uint64_t shown = 100, before = 100;
++        double t = 100.0;
++        bool held = false, others_right = true;
++        for (int i = 0; i < count; ++i) {
++            shown = std::max(before + static_cast<std::uint64_t>(limit), static_cast<std::uint64_t>(std::floor(t + work)) + 1);
++            const std::uint64_t gap = shown - before;
++            if (held) asked.push_back(gap);
++            else if (i > 1 && gap != static_cast<std::uint64_t>(std::max(limit, static_cast<int>(std::floor(work)) + 1))) others_right = false;
++            before = shown;
++            if (i > 1 && i % 10 == 0) s.wanted = later;
++            const std::uint64_t until = s.picture(shown);
++            s.picture(shown);  // the second display buffer register in the same refresh
++            held = until != 0;
++            t = static_cast<double>(std::max(until, shown));
++        }
++        if (!others_right) asked.clear();
++        return asked;
++    };
++    const auto all = [](const std::vector<std::uint64_t> &v, std::size_t from, std::uint64_t gap) {
++        if (v.size() <= from) return false;
++        for (std::size_t i = from; i < v.size(); ++i)
++            if (v[i] != gap) return false;
++        return true;
++    };
++    check(all(spare(2, 0.6, 1, 100), 0, 3), "slow host: a game at 30 with little work: each asked picture comes after three refreshes");
++    check(all(spare(2, 0.6, 2, 100), 0, 4), "slow host: two refreshes later: after four");
++    check(all(spare(1, 0.6, 1, 100), 0, 2), "slow host: a game at 60: after two");
++    const std::vector<std::uint64_t> busy = spare(2, 1.4, 1, 100);
++    check(busy.size() > 2 && busy[0] == 4 && all(busy, 1, 3), "slow host: a game that needs more than one refresh: one too late, then right");
++    check(all(spare(2, 2.5, 1, 100), 2, 4), "slow host: a game that needs three refreshes: after four");
++    check(spare(2, 0.6, 0, 100).empty(), "slow host: nothing asked, nothing held");
++
+     // The end-of-run count.
+     {
+         ps2::pace::Count n;

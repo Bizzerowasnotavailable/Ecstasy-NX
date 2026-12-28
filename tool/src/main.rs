@@ -309,7 +309,8 @@ pub fn eerecomp(paths: &Paths) -> Result<()> {
         }
     }
     let mut c = Command::new(paths.work.join("rt").join(exe("eerecomp")));
-    c.arg(paths.program()?).arg("--entries").arg(entries).arg("--host-pointers").arg("--hardware-sites").arg(sites).arg("--out").arg(&paths.generated);
+    c.arg(paths.program()?).arg("--entries").arg(entries).arg("--host-pointers").arg("--hardware-sites").arg(sites);
+    c.arg("--probes").arg(paths.root.join("config/probes.txt")).arg("--out").arg(&paths.generated);
     run(paths, "eerecomp", &mut c)?;
     let log = fs::read_to_string(paths.work.join("log/eerecomp.log"))?;
     for line in log.lines().filter(|l| l.starts_with("code ")) {
@@ -337,6 +338,7 @@ pub fn build_pc(paths: &Paths, options: &Options) -> Result<()> {
     let mut defines = pc_defines(paths)?;
     defines.push(format!("-DPS2_GENERATED={}", cmake_path(&paths.generated)));
     defines.push(format!("-DPS2_RUNTIME_LIB={}", cmake_path(&paths.work.join("rt/libps2runtime.a"))));
+    defines.push(format!("-DPS2_PORT={}", cmake_path(&paths.root.join("port"))));
     run(paths, "pc-configure", &mut cmake(&paths.vendor, &build, &defines)?)?;
     run_ninja(paths, "pc-build", &mut ninja(&build, options.jobs, &["ps2run"])?)
 }
@@ -359,9 +361,11 @@ fn build_nro(paths: &Paths, options: &Options) -> Result<()> {
         "-DCMAKE_BUILD_TYPE=Release".into(),
         format!("-DPS2_GENERATED={}", cmake_path(&paths.generated)),
         "-DPS2_DEKO3D_RENDER=ON".into(),
+        format!("-DPS2_PORT={}", cmake_path(&paths.root.join("port"))),
         "-DPS2_GAME_OPT=-g0".into(),  // debug information nobody reads, a third of the compile time
         format!("-DPS2_SWITCH_PGO={mode}"),
         format!("-DPS2_PGO_DIR={counts}"),
+        format!("-DSWITCH_ICON={}", cmake_path(&paths.root.join("assets/icon.jpg"))),
         "-DSWITCH_TITLE=Ecstasy".into(),
         "-DSWITCH_AUTHOR=Ecstasy".into(),
         format!("-DSWITCH_VERSION={}", env!("CARGO_PKG_VERSION")),
