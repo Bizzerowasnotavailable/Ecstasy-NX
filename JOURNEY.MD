@@ -42,7 +42,8 @@ Progress log of the static recompilation of GTA Tropical Edition (PS2 port), a m
 
 ## Open
 
-- [ ] Loading one of the game's own save games with a `settings.ini` was never tried.
+- [ ] Loading the game's own saves, the settings put back after it, and the ten new vector programs were only seen in the PC build. No `.nro` was
+  built from them yet; it needs a new profile first (`ecstasy nro --record`, play, `ecstasy profile`, `ecstasy nro`).
 - [ ] Mods are listed in the launcher and the choice is remembered, but nothing loads them.
 - [ ] The person who reported 15 frames a second has not tried the current `.nro` yet. In the separate copy of Eden it gets from a cold start
   through the first mission and into the city with buttons pressed by a script.
@@ -51,9 +52,8 @@ Progress log of the static recompilation of GTA Tropical Edition (PS2 port), a m
 - [ ] Sound was measured, not listened to. It is silent for about 40 s between the skipped film and the first cutscene, mostly loading
   screens; not compared with the PC build.
 - [ ] `PS2_IOP_RPC_USEC=50` is an estimate. It changes neither picture nor sound of the film; gameplay was not compared with and without it.
-- [ ] The first word of the mission text "Kill convoy guards!" is drawn almost black, on the PC build too. Unknown whether that is a fault.
-- [ ] Missions after the first one have not been played. Code or vector programs that only they use would run in the interpreter, slowly.
-- [ ] During one transition the letterbox bars show leftovers of the loading screen. Unknown whether the original does that too.
+- [ ] Missions 1 to 30 were each started by a script and run for 50 s with random buttons, not played to their end by a person. Vector
+  programs for some mixes of fog and clipping were never met; if a place needs one, it runs in the interpreter, slowly.
 - [ ] Nothing was started on a console. The CI builds and tests the tool on Windows, Linux and macOS, but a whole build of the game was only made
   on Windows.
 
@@ -306,3 +306,32 @@ loop takes a whole core (`SDL_MAIN_CALLBACK_RATE=60` stops that), and each of th
 version. That made single seconds of 30 to 45 frames which looked like the game's fault.
 
 **Cold start in Eden** through the launcher with the Switch's buttons: 2x chosen there, film with sound, loading screens, first cutscene.
+
+### 2026-12-28: saves that load, and places nobody had been to
+
+**The game's own saves.** Saving worked, loading never did: the menu went back to its list without a word. The game checks a save before it loads
+it and reads at most 8 blocks for that; this mod's saves have 9, so it takes the length of the ninth for the checksum. Run entirely in the
+interpreter it refuses the same file, so a PS2 does too: a fault of the mod.
+
+- `ecstasy translate` now changes that one number (8 to 16, at 00406D3C) in the program it takes from the disc. The disc image stays as it is.
+  This is the only place where the game's own code is changed.
+- Seen on the PC, in the translated build: saved, loaded from the pause menu, saved again into the second slot, and after a cold start the game
+  loaded the newer of the two by itself, as Vice City does.
+- **A mistake of the last entry:** the two hooks that put `settings.ini` back after a load sat in the code that writes a save. They were only
+  read in the code, never run. Now they are in the code that loads: a save with other settings was loaded, and the player's three came back.
+
+**Places nobody had been to.** 68 scenes ran on the PC for 50 s each with random buttons: missions 1 to 30, seven kinds of weather by day and by
+night, 15 vehicles, 9 interiors; and six runs of 250 s from a cold start or a saved state. None stopped, and a picture of each looked right.
+
+- No code was missing. 13 instructions, 11 of them in saving and loading, reached a device where the translation expected memory; they are
+  known now.
+- Two vector programs were missing. One is a jump target that only another jump target leads to. `vurecomp` follows them all the way now, 114
+  programs instead of 104 (`patches/0011`), and the other one did not come up again either.
+- Twelve of the scenes again with the new build: all 60 pictures are the same, byte for byte.
+
+**Two odd pictures that are the mod's own.** The interpreter makes the same ones, and the reason is in the game's code and files:
+
+- For a second between two islands, palm trees in wrong colours, also as leftovers in the letterbox bars. The mod's `SPLASH1.TXD` says it has
+  smaller copies of its picture, which it has not, so the game looks for the palette three blocks behind it.
+- The first word of "Kill convoy guards!" is black. The game draws a text's shadow first, and a colour code in the middle of the text leaves the
+  shadow's black for the beginning of the text itself.

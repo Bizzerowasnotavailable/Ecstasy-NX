@@ -15,7 +15,7 @@ ignores. `ecstasy guard` and the CI check that.
 ## How it works
 
 1. The mod's own PS2 machine code is translated, instruction by instruction, to C++ (static recompilation). No game logic is
-   rewritten by hand.
+   rewritten by hand. One number in it is corrected: the mod cannot load its own saves, on a PS2 either.
 2. The result runs headless on your PC to find code and vector unit programs the static pass cannot see.
 3. devkitA64 compiles the same C++ for the Switch. Drawing goes through deko3d, and the emulation, vector unit and drawing threads
    each get a core of their own.
@@ -41,9 +41,10 @@ It is playable in the Eden emulator, with sound, from a cold start through the f
 **Left to do**
 
 - The first seconds of the intro film
-- Load one of the game's own save games with the kept settings (never tried)
+- Try the game's own saves in Eden. Loading them works in the PC test build since today, from the menu and at the start; an `.nro` with it
+  was not built yet
 - Load mods; the launcher only lists them so far
-- Play the missions after the first one
+- Play the missions to their end (all were started and run for a while by a script, without a fault)
 - Try it on a console
 
 How it got here, with all measurements: [JOURNEY.MD](JOURNEY.MD).

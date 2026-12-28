@@ -285,12 +285,25 @@ fn build_tools(paths: &Paths, options: &Options) -> Result<()> {
     run_ninja(paths, "tools-build", &mut ninja(&build, options.jobs, &["eerecomp", "vurecomp", "ps2runtime"])?)
 }
 
+/// The mod's check of a save reads at most 8 blocks and its saves have 9, so it refused all of them, on a PS2 too. Room for 16 here;
+/// the check still ends with the last byte. The instructions around the limit tell that it is the right place.
+fn repair_save_check(program: &mut [u8]) -> bool {
+    let code = |limit: u32| [0x2C41_0005, 0x1420_0003, 0x2A22_0000 | limit, 0x1440_FFA0].map(u32::to_le_bytes).concat();
+    let Some(at) = program.windows(16).position(|w| w == code(8)) else { return false };
+    program[at..at + 16].copy_from_slice(&code(16));
+    true
+}
+
 fn translate(paths: &Paths, options: &Options, disc: &Path) -> Result<()> {
     println!("== translating");
     let mut iso = iso::Iso::open(disc)?;
     let boot = iso::boot_program(&String::from_utf8_lossy(&iso.read("SYSTEM.CNF")?))?;
     fs::create_dir_all(paths.game.join("disc"))?;
-    fs::write(paths.game.join("disc").join(&boot), iso.read(&boot)?)?;
+    let mut program = iso.read(&boot)?;
+    if !repair_save_check(&mut program) {
+        println!("   the save check to repair is not in this program: saves made in the game may not load");
+    }
+    fs::write(paths.game.join("disc").join(&boot), program)?;
     fs::write(paths.game.join("boot.txt"), &boot)?;
     fs::write(paths.game.join("iso.txt"), cmake_path(&fs::canonicalize(disc)?))?;
     println!("   boots {boot}");
@@ -450,12 +463,20 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::progress;
+    use super::{progress, repair_save_check};
 
     #[test]
     fn reads_ninja_progress() {
         assert_eq!(progress("[12/240] Building CXX object a.o"), Some((12, 240)));
         assert_eq!(progress("warning: [x/y]"), None);
         assert_eq!(progress("[0/0] nothing"), None);
+    }
+
+    #[test]
+    fn repairs_the_save_check_once() {
+        let mut program = [0u32, 0x2C41_0005, 0x1420_0003, 0x2A22_0008, 0x1440_FFA0, 0].map(u32::to_le_bytes).concat();
+        assert!(repair_save_check(&mut program));
+        assert_eq!(program[12..16], 0x2A22_0010u32.to_le_bytes());
+        assert!(!repair_save_check(&mut program));
     }
 }

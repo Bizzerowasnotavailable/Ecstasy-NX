@@ -24,7 +24,7 @@ struct GameSetting {
     std::int32_t least, most, usual;  // the limits the game's menu keeps to, and what it starts with
 };
 
-// What the game writes into its save games out of its options menu (the code at 00407370; 00407F60 reads it back). Each one was found by
+// What the game writes into its save games out of its options menu (the code at 00407F60; 00407000 reads it back). Each one was found by
 // switching it in the pause menu and comparing the PS2's memory before and after; the limits are those of the menu's code (002607F0 to
 // 00260910, 00263298 to 002634D0). Left out are the radio station, which the menu takes from the car, and the language, which the game takes
 // from the console.
@@ -49,8 +49,8 @@ constexpr std::size_t kCount = std::size(kGame);
 // Where the game itself sets them. The translated program calls probe() in front of these instructions (config/probes.txt).
 constexpr std::uint32_t kStarted = 0x00273EE4u;  // main() has set up the controllers; nothing has used a setting yet
 constexpr std::uint32_t kNewGame = 0x00260C80u;  // a new game has just set both volumes back
-constexpr std::uint32_t kLoading = 0x00407F60u;  // a save game is about to bring its own along ...
-constexpr std::uint32_t kLoaded = 0x00408378u;   // ... and has; the game goes on to use them
+constexpr std::uint32_t kLoading = 0x00407168u;  // a save game is about to bring its own along ...
+constexpr std::uint32_t kLoaded = 0x0040752Cu;   // ... and has; the game goes on to use them
 
 std::mutex g_lock;
 std::string g_file;

@@ -1439,7 +1439,7 @@ index 0000000..1a6781c
 +    std::size_t kept_ = 0;
 +};
 diff --git a/recomp/vurecomp_gen.cpp b/recomp/vurecomp_gen.cpp
-index 569e9e3..7d3ff9a 100644
+index 569e9e3..b40d0f2 100644
 --- a/recomp/vurecomp_gen.cpp
 +++ b/recomp/vurecomp_gen.cpp
 @@ -11,6 +11,7 @@
@@ -1674,6 +1674,15 @@ index 569e9e3..7d3ff9a 100644
  
  // The key a program is built and found under, worked out from its code: VU0 keeps program_key (the address counts), VU1 has program_key_moved
  // (the same code at any address is one program). A recording of the old kind (VU1, its name holds a key that counted the address) is a
+@@ -1959,7 +2013,7 @@ Result generate_files(std::vector<Input> inputs, const fs::path &out_dir, std::u
+         });
+         for (std::size_t rank = 0; rank < recorded; ++rank) programs[by_time[rank]].root = rank;
+     }
+-    for (std::size_t i = 0; i < (with_targets ? recorded : 0); ++i) {
++    for (std::size_t i = 0; i < (with_targets ? programs.size() : 0); ++i) {  // the list grows: a target can call on and jump on itself
+         if (programs[i].unit == 0) continue;  // VU0 entries are called by the EE and recorded individually.
+         const std::uint32_t kMask = 16383u;
+         std::set<std::uint32_t> targets;
 diff --git a/runtime/include/ps2/fpu.hpp b/runtime/include/ps2/fpu.hpp
 index 82a7e2e..d3efe59 100644
 --- a/runtime/include/ps2/fpu.hpp
