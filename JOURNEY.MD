@@ -369,5 +369,7 @@ have a repository of their own, and the launcher a page that is to download them
 - Words before the first colour of a text were black in mods too (see above). The host puts `~w~` in front now.
 - Tests began in the middle of the first mission's shooting. The tool now passes it and puts the player into a street by day.
 
-**Open:** with the example `speedometer` the game stands still as soon as the player sits in a car. The same drive with `car-delivery` alone and with
-`fast-infernus` runs on.
+**A car's name could stop the game.** With the example `speedometer` everything stood still as soon as the player sat in a car. The game was
+counting lines (0x2CE3C0): a word wider than the line begins a new line, where it is still too wide, and so on for ever. The width is
+whatever was used last. The game's own texts set it; a text drawn by a script leaves it at 182, and "Infernus" in the large letters is wider.
+`draw_text` sets 640 now, and the same drive goes on, with 45 to 152 km/h on the screen.

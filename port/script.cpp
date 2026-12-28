@@ -65,6 +65,7 @@ function draw_text(x, y, words, look)
   game.set_text_centre(look.centre and 1 or 0)
   game.set_text_right_justify(look.right and 1 or 0)
   game.set_text_proportional(1)
+  game.set_text_wrapx(640)  -- it stays set, and a car's name wider than it keeps the game counting lines for ever
   game.display_text(x, y, text(words, true))
 end
 function load_model(id)

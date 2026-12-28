@@ -367,7 +367,6 @@ game.set_time_of_day(12, 0)
 game.force_weather_now(0)
 game.release_weather()
 game.clear_prints()
-game.clear_this_print('M_PASSD')
 ";
 
 /// Plays a new game with these mods, without a window: what they print and do wrong, and pictures.
