@@ -104,7 +104,7 @@ index b2dde6d..5311c5b 100644
      if (window) ps2::crash::enter_thread(ps2::crash::Thread::Gpu);  // this thread shows the pictures from now on
  #ifdef __SWITCH__
 diff --git a/host/window.cpp b/host/window.cpp
-index d552442..df19fbd 100644
+index d552442..331c2fb 100644
 --- a/host/window.cpp
 +++ b/host/window.cpp
 @@ -9,6 +9,11 @@
@@ -200,7 +200,7 @@ index d552442..df19fbd 100644
      if (g_block_input[port]) {
          if (!pressed) g_block_input[port] = false;  // all let go: from the next pass on the game gets this port again
          pressed = 0;
-@@ -1314,7 +1377,75 @@ void menu_show_again() {
+@@ -1314,7 +1377,76 @@ void menu_show_again() {
      SDL_RenderPresent(g_renderer);
  }
  
@@ -237,15 +237,16 @@ index d552442..df19fbd 100644
 +        quit.type = SDL_QUIT;
 +        SDL_PushEvent(&quit);
 +    }
-+    // the speed, once a second: vertical blanks the game ran, and new pictures it showed
-+    static std::uint64_t since = now, blanks = ps2::frames_run(), pictures = ps2::pictures_shown();
++    // the speed, once a second: vertical blanks the game ran, and new pictures it showed; from one blank to another, or chance makes it one more or less
++    static std::uint64_t since = now, blanks = ps2::frames_run(), pictures = ps2::pictures_shown(), last = blanks;
++    const std::uint64_t b = ps2::frames_run(), p = ps2::pictures_shown();
++    const bool blank = std::exchange(last, b) != b;
 +    if (menu_open()) {
 +        since = now;
-+        blanks = ps2::frames_run();
-+        pictures = ps2::pictures_shown();
-+    } else if (now - since >= 1000) {
++        blanks = b;
++        pictures = p;
++    } else if (blank && now - since >= 1000) {
 +        const double seconds = static_cast<double>(now - since) / 1000.0;
-+        const std::uint64_t b = ps2::frames_run(), p = ps2::pictures_shown();
 +        port::menu_speed(static_cast<double>(b - blanks) / seconds, static_cast<double>(p - pictures) / seconds);
 +        since = now;
 +        blanks = b;
@@ -276,7 +277,7 @@ index d552442..df19fbd 100644
      if (g_menu.is_open()) return;
      reload_keys_if_changed();
      g_note_text.clear();
-@@ -1496,7 +1627,11 @@ void audio_callback(void *, Uint8 *stream, int length);
+@@ -1496,7 +1628,11 @@ void audio_callback(void *, Uint8 *stream, int length);
  // How loud it should be now. Silence is still sound that the device takes, so the game's speed does not notice a mute.
  float wanted_gain() {
      const bool away = g_keys.mute_background && !(g_window && (SDL_GetWindowFlags(g_window) & SDL_WINDOW_INPUT_FOCUS));
@@ -288,7 +289,7 @@ index d552442..df19fbd 100644
  }
  
  void list_sound_devices() {
-@@ -1982,6 +2117,9 @@ void show_notice() {
+@@ -1982,6 +2118,9 @@ void show_notice() {
          }
          g_notice_text = n.text;
          g_notice_until = SDL_GetTicks() + (n.kind == 0 ? 5000u : 6000u);
@@ -298,7 +299,7 @@ index d552442..df19fbd 100644
          if (g_note_wanted && n.kind > 0) {  // the answer to a save or load that the menu asked for: shown over the picture for a moment
              g_note_wanted = false;
              if (!g_menu.is_open()) {
-@@ -2046,6 +2184,9 @@ void poll() {
+@@ -2046,6 +2185,9 @@ void poll() {
              ps2::flush_memory_card();  // right away: a save made a moment ago must not wait for the emulation to wind down
              ps2::halt("window closed");
              close_menu("the window was closed");  // a game that waits for the menu must go on to see the halt
@@ -308,7 +309,7 @@ index d552442..df19fbd 100644
          }
          if (e.type == SDL_AUDIODEVICEADDED || e.type == SDL_AUDIODEVICEREMOVED) {
              if (e.adevice.iscapture) ps2host::mic_device_event(e.type == SDL_AUDIODEVICEADDED, e.adevice.which);
-@@ -2111,6 +2252,9 @@ void poll() {
+@@ -2111,6 +2253,9 @@ void poll() {
      const auto after_events = ps2::hitch::on() ? ps2::hitch::Clock::now() : ps2::hitch::Clock::time_point{};
      for (int port = 0; port < ps2::pad_count(); ++port) poll_port(port);
      show_notice();
@@ -318,7 +319,7 @@ index d552442..df19fbd 100644
      g_gain.set(wanted_gain());  // (the window may have come to the front or left it)
      if (g_menu_redraw) menu_show_again();
      if (ps2::hitch::on() && ps2::hitch::ms_since(after_events) > ps2::hitch::threshold_ms() / 3)
-@@ -2173,8 +2317,8 @@ bool no_limit() {
+@@ -2173,8 +2318,8 @@ bool no_limit() {
  // that takes its sound in large blocks (wireless headsets over WASAPI) then makes the frames uneven: seven of 20 ms, one of 30 ms, one
  // of 3 ms, about six times a second (measured with Urban Reign and a Corsair HS80), which shows as judder in every camera pan even
  // at a steady 50 fps. By default the clock paces the game instead, one frame every 1/50 or 1/60 s, and the sound only steers that
@@ -329,7 +330,7 @@ index d552442..df19fbd 100644
  bool audio_paced() {
      static const bool on = ps2::os::env("PS2_PACE") == "audio";
      return on;
-@@ -2182,6 +2326,8 @@ bool audio_paced() {
+@@ -2182,6 +2327,8 @@ bool audio_paced() {
  
  constexpr double kSteerMs = 90.0;  // the sound the clock-paced game keeps waiting for the device: enough that a device taking large blocks does not dip it under the stretcher's gap guard (~45 ms with a 20 ms frame), which would stretch the sound for no reason
  
@@ -338,7 +339,7 @@ index d552442..df19fbd 100644
  // Waits until the performance counter reaches `target`: sleeps while more than 2 ms are left, then spins, for a frame edge within
  // a few microseconds (SDL_Delay alone wakes up to a millisecond late, which is the unevenness this is meant to remove).
  void wait_until(std::uint64_t target) {
-@@ -2198,8 +2344,24 @@ void wait_until(std::uint64_t target) {
+@@ -2198,8 +2345,24 @@ void wait_until(std::uint64_t target) {
  // Ends a frame on the clock. A game that draws every second frame alternates a long frame and a short one; the time the long one ran over
  // is owed by the short one, so what counts is the end of the frame before as it was planned, not as it came. Counting from "now" after
  // every late frame made the short ones wait in full, and a scene of 32 + 3 ms ran at 41 frames a second instead of 57. What can be
@@ -365,7 +366,7 @@ index d552442..df19fbd 100644
  void pace_by_clock(std::uint64_t period) {
      const std::uint64_t now = SDL_GetPerformanceCounter();
      if (!g_last) {
-@@ -2207,7 +2369,11 @@ void pace_by_clock(std::uint64_t period) {
+@@ -2207,7 +2370,11 @@ void pace_by_clock(std::uint64_t period) {
          return;
      }
      g_last += period;
@@ -378,7 +379,7 @@ index d552442..df19fbd 100644
      wait_until(g_last);
  }
  
-@@ -2219,7 +2385,7 @@ void pace() {
+@@ -2219,7 +2386,7 @@ void pace() {
          g_pipe->frame(audio_seconds());
          const double started = audio_seconds();
          const double frequency = static_cast<double>(SDL_GetPerformanceFrequency());
@@ -387,7 +388,7 @@ index d552442..df19fbd 100644
          const auto period = static_cast<std::uint64_t>(frequency / (ps2::g_options.pal ? 50.0 : 60000.0 / 1001.0) * (1.0 + steer));
          pace_by_clock(period);
          // a device that takes far less than the game makes (or none at all) must still hold the game: the old wait, as a ceiling
-@@ -2364,17 +2530,20 @@ struct WaitLog {
+@@ -2364,17 +2531,20 @@ struct WaitLog {
      std::uint64_t seen_polls = 0;
      static double ms(Clock::time_point from) { return std::chrono::duration<double, std::milli>(Clock::now() - from).count(); }
      double seen_vu = 0;
@@ -411,7 +412,7 @@ index d552442..df19fbd 100644
          seen_interpreted = ps2::vu1_interpreted_calls();
          seen_vu = ps2::vu_thread_idle_ms();
          since = Clock::now();
-@@ -2432,9 +2601,9 @@ void on_vblank() {
+@@ -2432,9 +2602,9 @@ void on_vblank() {
      present();
      pace();
      if (frame_log().file) frame_log().frame(0.0, 0.0, queued_ms());
@@ -423,7 +424,7 @@ index d552442..df19fbd 100644
              poll();
              SDL_Delay(10);
          }
-@@ -2812,6 +2981,9 @@ bool open_window(bool fullscreen) {
+@@ -2812,6 +2982,9 @@ bool open_window(bool fullscreen) {
      g_notice_until = SDL_GetTicks() + 30000;
      refresh_title();
      apply_mouse_mode();
@@ -693,10 +694,25 @@ index c18dfda..c6f02fc 100644
  bool FileLock::take(const std::string &file, bool &busy, std::string &why) {
      release();
 diff --git a/runtime/src/quick_keys.inc b/runtime/src/quick_keys.inc
-index 7ea5900..7772b4a 100644
+index 7ea5900..03ebc60 100644
 --- a/runtime/src/quick_keys.inc
 +++ b/runtime/src/quick_keys.inc
-@@ -605,7 +605,7 @@ void save() {
+@@ -124,10 +124,11 @@ bool write_whole(const fs::path &target, const void *data, std::size_t size, std
+ }
+ 
+ bool read_whole(const fs::path &file, std::vector<std::uint8_t> &out) {
+-    std::ifstream in(file, std::ios::binary);
++    std::ifstream in(file, std::ios::binary | std::ios::ate);
+     if (!in) return false;
+-    out.assign(std::istreambuf_iterator<char>(in), {});
+-    return true;
++    out.resize(static_cast<std::size_t>(in.tellg()));  // in one go: in small pieces the Switch takes seconds for a quick save
++    in.seekg(0);
++    return static_cast<bool>(in.read(reinterpret_cast<char *>(out.data()), static_cast<std::streamsize>(out.size())));
+ }
+ 
+ std::string megabytes(std::size_t bytes) {
+@@ -605,7 +606,7 @@ void save() {
          [[fallthrough]];
      case Serialized::failed:
          g_tries[0] = 0;
@@ -705,7 +721,7 @@ index 7ea5900..7772b4a 100644
          return;
      case Serialized::done: break;
      }
-@@ -618,13 +618,13 @@ void save() {
+@@ -618,13 +619,13 @@ void save() {
      worker().post([file, bytes = std::move(w.out), card = std::move(card), has_card]() {
          std::string why;
          if (!write_whole(file, bytes.data(), bytes.size(), why)) {
@@ -721,7 +737,7 @@ index 7ea5900..7772b4a 100644
      });
  }
  
-@@ -633,7 +633,7 @@ void load() {
+@@ -633,7 +634,7 @@ void load() {
      worker().drain(10000);  // a save made a moment ago must be in the folder
      const std::vector<fs::path> all = quick_states();
      if (all.empty()) {
@@ -730,7 +746,7 @@ index 7ea5900..7772b4a 100644
          return;
      }
      const fs::path file = all.back();
-@@ -671,7 +671,7 @@ void load() {
+@@ -671,7 +672,7 @@ void load() {
      record_for_state(file, CardAt::own);  // a new recording from this state; the card is the one in use now, not the copy beside the state
      std::fprintf(stderr, "[state] quick load %s (frame %llu)\n", os::utf8(file).c_str(), static_cast<unsigned long long>(g_frames));
      const std::string note = card_note(file);
@@ -739,7 +755,7 @@ index 7ea5900..7772b4a 100644
  }
  
  // ---- the picture of a report ----
-@@ -1116,10 +1116,10 @@ bool replay_begin() {
+@@ -1116,10 +1117,10 @@ bool replay_begin() {
  
  void quick_request(QuickKey key) {
      unsigned bit = quick::kSave;

@@ -30,25 +30,18 @@ It is playable in the Eden emulator, with sound, from a cold start through the f
 
 **Working, seen in Eden**
 
-- Gameplay at 55 to 60 of 60 frames a second nearly everywhere on an i7-7700. The first seconds of the intro film and a few views in the city are
-  slower. This was measured before the changes of this day.
-- Launcher, menu in the game (L3 + R3), quick save and quick load
-- The game's settings are kept in a file; the memory card can be saved more than once
+- Gameplay at full speed on an i7-7700 in every place measured (mostly 59 to 60 of 60 frames a second, single seconds at 56): the first mission, a
+  view along a whole street, the city by day. Also with 3x upscaling and anti-aliasing. The first eight seconds of the intro film run at 48 to 50.
+- Never faster than 100 % either; where a machine is too slow, "Hold full speed" draws fewer pictures instead of slowing the game down
+- Launcher, menu in the game (L3 + R3), speed display, quick save and quick load
+- The game's settings are kept in a file and survive a quick load; the memory card can be saved more than once
 - Wide screen fills a 16:9 screen
-- Upscaling to 2x
-- The game's speed no longer goes above 100 % after a hitch, and "Hold full speed" keeps it up by drawing fewer pictures
-
-**Written, not tested yet**
-
-- More speed: quicker vector programs and float arithmetic, disc reads ahead of time. No `.nro` guided by the new profile was built and measured yet.
-- Anti-aliasing without the long pause when it is switched on
-- The launcher's upscaling from the first picture on, and settings that survive a quick load
-- Upscaling to 3x and the speed display, in Eden
+- Anti-aliasing and upscaling (2x, 3x), each switched on and off while the game runs
 
 **Left to do**
 
-- Build, test and measure all of the above, then look at the places that are still slow
-- Load one of the game's own save games with the kept settings
+- The first seconds of the intro film
+- Load one of the game's own save games with the kept settings (never tried)
 - Load mods; the launcher only lists them so far
 - Play the missions after the first one
 - Try it on a console

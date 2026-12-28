@@ -42,13 +42,12 @@ Progress log of the static recompilation of GTA Tropical Edition (PS2 port), a m
 
 ## Open
 
-- [ ] Build the `.nro` with the newly recorded profile, test it in Eden (last entry, "Written, not run yet"), and measure its speed on a quiet PC.
 - [ ] Loading one of the game's own save games with a `settings.ini` was never tried.
 - [ ] Mods are listed in the launcher and the choice is remembered, but nothing loads them.
 - [ ] The person who reported 15 frames a second has not tried the current `.nro` yet. In the separate copy of Eden it gets from a cold start
   through the first mission and into the city with buttons pressed by a script.
-- [ ] Not everything is at 60 in the last `.nro` that was measured, in Eden on an i7-7700: the first seconds of the intro film run at 38 to 50, a view along a whole street at 45 to
-  60. The thread that runs the game is the limit there, the vector unit's is close behind.
+- [ ] The first eight seconds of the intro film run at 48 to 50 of 60 frames a second in Eden on an i7-7700. The thread that runs the game is the
+  limit, and its time is spread thin: the film's translated code 32 %, the stand-in for the film chip 18 %, DMA 8 %, sound processor 8 %.
 - [ ] Sound was measured, not listened to. It is silent for about 40 s between the skipped film and the first cutscene, mostly loading
   screens; not compared with the PC build.
 - [ ] `PS2_IOP_RPC_USEC=50` is an estimate. It changes neither picture nor sound of the film; gameplay was not compared with and without it.
@@ -239,8 +238,7 @@ frames with random buttons after that met no missing code, no new vector program
 ### 2026-12-28: launcher, menu, settings, wide screen, 2x and 3x
 
 The `.nro` starts with a launcher now, and both sticks (L3 + R3) open the same pages in the game. That code is the port's own and lives in
-`port/`; ps22switch only got the hooks for it (`patches/0014`). It was used in Eden with the Switch's buttons; what
-was not is in the list at the end.
+`port/`; ps22switch only got the hooks for it (`patches/0014`). It was used in Eden with the Switch's buttons.
 
 **Settings.** The game keeps its options only inside a save game, so they were gone whenever it was closed without saving. The place of each
 option was found by switching it in the pause menu and comparing the PS2's memory before and after; the limits are those of the menu's code.
@@ -279,18 +277,32 @@ the finished picture, at every resolution.
   The launcher keeps its 11 MB now.
 - **Lost button presses in the launcher:** drawing its background took half a second. Now 7 ms.
 - **A and B were swapped in the menu**, because the game's Cross is the lower button.
-- **Switching anti-aliasing on froze the picture for 8 s.** Eden translates every place of a shader that reads the picture by itself, slowly, and
-  this one had 116. Written with loops it has a few. Calculated on two pictures, a colour differs by
-  1 of 255 at most; the new form has not run in Eden yet.
+- **Switching anti-aliasing on froze the picture for 8 s.** Eden logs a warning for every place of a shader that reads the picture, and this one
+  had 116. Written with loops it has a few. On one still picture 2.6 % of the dots change, all at edges; switched off, the old picture is back.
+- **The launcher's upscaling did not count at the start.** ps22switch's own `keys.ini` remembers the size of the last run, and that won.
+- **A quick load took the settings back** to those of the quick save, and they went into `settings.ini` as if the player had chosen them.
+- **A quick load took 3.1 s**, because the file was read in small pieces. Now 0.13 s.
 
 **Is it still the same game?** The machine state after the same frames on the PC, this build against the last one: 0 of 46 million bytes differ in
 the street scene (300), the city by day (500, with buttons) and the film (500). In the first mission (500, with buttons) 2 bytes differ, the
 sticky overflow and invalid bits of the float unit's status, which no instruction of the game reads. At 1x the pictures of three scenes are the old ones, dot
 for dot. In the first mission thin lines in the sky are new; the exact way of drawing (on the processor's rules, slow) shows them too.
 
-**Written, not run yet**
+**Speed**, guided by a new profile from six scenes, on a quiet PC. "Before" is the build of the entry above. Refreshes a second, 60 is full speed;
+the time to spare is what the thread that runs the game has left of the 16.7 ms of a refresh.
 
-- The launcher's upscaling did not count at the start: ps22switch's own `keys.ini` remembers the size of the last run, and that won. Changed.
-- A quick load brought the settings of back then along, and they went into `settings.ini` as if the player had chosen them. Changed.
-- Not seen in Eden: 3x, switching the resolution while the game runs, the speed display, a picture with anti-aliasing close up.
-- No speeds here: the profile was recorded again (six scenes), but no `.nro` was built with it, and the PC was busy with other work.
+| Scene in Eden | Before | Now |
+|---|---|---|
+| First mission, on foot, buttons pressed | 52 to 61 | 56 to 60, 3.8 ms to spare |
+| Along a whole street, buttons pressed | 58 to 60 | 59 to 60, 7.6 ms to spare |
+| City by day, buttons pressed | 57 to 61 | 57 to 60, 7.5 ms to spare |
+| Intro film, first 8 s | 43 to 48 | 48 to 50 |
+| Intro film after that | 54 to 61 | 54 to 61 |
+
+With 3x and anti-aliasing together the first mission holds 60 too, with no picture dropped in 23 s and 2.9 ms to spare.
+
+**The Eden used for testing was slower than the one people play with**, so earlier numbers here are too low. It is the command-line version. Its main
+loop takes a whole core (`SDL_MAIN_CALLBACK_RATE=60` stops that), and each of the shader warnings above costs it 6 ms, 0.4 ms in the windowed
+version. That made single seconds of 30 to 45 frames which looked like the game's fault.
+
+**Cold start in Eden** through the launcher with the Switch's buttons: 2x chosen there, film with sound, loading screens, first cutscene.
