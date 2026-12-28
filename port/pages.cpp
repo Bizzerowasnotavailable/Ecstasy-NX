@@ -1,9 +1,5 @@
 #include "pages.hpp"
 
-#include <algorithm>
-#include <dirent.h>
-#include <sys/stat.h>
-
 #include "port.hpp"
 #include "settings.hpp"
 
@@ -51,26 +47,17 @@ Page speed_page(bool running) {
     return p;
 }
 
-std::vector<std::string> mod_folders() {
-    std::vector<std::string> found;
-    if (DIR *d = opendir("mods")) {
-        while (const dirent *e = readdir(d)) {
-            const std::string name = e->d_name;
-            struct stat what{};
-            if (name[0] != '.' && stat(("mods/" + name).c_str(), &what) == 0 && S_ISDIR(what.st_mode)) found.push_back(name);
-        }
-        closedir(d);
-    }
-    std::sort(found.begin(), found.end());
-    return found;
+std::string about_mod(const Mod &m) {
+    std::string help = m.about;
+    for (const std::string &part : {m.version.empty() ? "" : "Version " + m.version + ".", m.author.empty() ? "" : "By " + m.author + "."})
+        if (!part.empty()) help += (help.empty() ? "" : " ") + part;
+    return help;
 }
 
 Page mods_page() {
     Page p{"Mods", {}};
-    const std::vector<std::string> mods = mod_folders();
-    for (const std::string &m : mods) p.rows.push_back(toggle(m, "mod." + m, 0, "Remembered for the version that can load mods."));
-    p.rows.push_back(note(mods.empty() ? "No mods yet. This version cannot load any; folders in \"mods\" next to the program will be listed here."
-                                       : "This version cannot load mods yet. What you switch on here is remembered."));
+    for (const Mod &m : installed_mods()) p.rows.push_back(toggle(m.name, "mod." + m.id, 0, about_mod(m)));
+    if (p.rows.empty()) p.rows.push_back(note("No mods yet. The next page gets some from the internet; your own are folders in \"mods\" next to the program."));
     return p;
 }
 

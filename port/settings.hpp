@@ -17,14 +17,16 @@ void save_settings();
 int setting(const std::string &name, int usual);
 void set_setting(const std::string &name, int value);
 
+std::string trimmed(const std::string &s);
+
 // The game's settings as the file has them into the running game, at its next picture. Any thread may ask for it.
 void put_settings_into_game();
 
 // The picture on the screen as wide as the game draws it now, unless the player wants it otherwise.
 void shape_picture();
 
-// Gives the runtime its hooks: puts the settings into the game, notices what the player changes in the game's own menu, and shows the
-// picture as wide as the game draws it.
+// Gives the runtime its hooks: puts the settings into the game, notices what the player changes in the game's own menu, shows the
+// picture as wide as the game draws it, and lets the mods' scripts take their turn.
 void watch_game();
 
 }  // namespace port

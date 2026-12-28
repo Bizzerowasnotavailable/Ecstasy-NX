@@ -13,6 +13,8 @@
 #include <ps2/os.hpp>
 #include <ps2/system.hpp>
 
+#include "mods.hpp"
+
 namespace port {
 namespace {
 
@@ -63,11 +65,6 @@ std::string *find(const std::string &name) {
     return nullptr;
 }
 
-std::string trimmed(const std::string &s) {
-    const std::size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n");
-    return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
-}
-
 std::int32_t read(const GameSetting &s) {
     const std::uint8_t *p = ps2::g_ram + s.address;
     std::uint32_t v = 0;
@@ -104,10 +101,12 @@ void put_back(const char *why) {
 }
 
 void at_probe(std::uint32_t pc) {
+    if (script_probe(pc)) return;
     if (pc == kStarted) put_back("the game starts");
     else if (pc == kNewGame) put_back("a new game");
     else if (pc == kLoading) g_watching = false;
     else if (pc == kLoaded) put_back("a save game was loaded");
+    if (pc == kNewGame || pc == kLoaded) restart_scripts();
 }
 
 // Once a picture
@@ -115,7 +114,10 @@ void look() {
     static const bool from_state = !ps2::g_options.load_state_path.empty();
     static std::uint64_t last = 0;
     const std::uint64_t picture = ps2::frame_count();
-    if (g_watching && picture != last + 1) put_back("a quick save was loaded");  // its memory has the settings of back then
+    if (g_watching && picture != last + 1) {  // its memory has the settings of back then, and other people in other places
+        put_back("a quick save was loaded");
+        restart_scripts();
+    }
     last = picture;
     if (from_state && !g_watching) {  // a run from a saved state never passes the start: its memory holds the settings already
         for (std::size_t i = 0; i < kCount; ++i) g_seen[i] = read(kGame[i]);
@@ -147,6 +149,11 @@ void look() {
 }
 
 }  // namespace
+
+std::string trimmed(const std::string &s) {
+    const std::size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n");
+    return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
+}
 
 void load_settings(const std::string &file) {
     const std::lock_guard hold(g_lock);

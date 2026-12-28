@@ -1,9 +1,11 @@
 // Draws the port's screens into picture files, for a look at them without a console:
-//   clang++ -std=c++23 -I.. screens.cpp ../ui.cpp ../pages.cpp ../launcher.cpp ../menu.cpp -o screens && ./screens <folder>
+//   clang++ -std=c++23 -I.. screens.cpp ../ui.cpp ../pages.cpp ../launcher.cpp ../menu.cpp ../download.cpp -o screens && ./screens <folder>
+#include <cassert>
 #include <cstdio>
 #include <map>
 #include <string>
 
+#include "download.hpp"
 #include "launcher.hpp"
 #include "menu.hpp"
 #include "port.hpp"
@@ -14,6 +16,15 @@ static std::map<std::string, int> g_values;
 int setting(const std::string &name, int usual) { return g_values.contains(name) ? g_values[name] : usual; }
 void set_setting(const std::string &name, int value) { g_values[name] = value; }
 void save_settings() {}
+std::string trimmed(const std::string &s) {
+    const std::size_t from = s.find_first_not_of(" \r"), to = s.find_last_not_of(" \r");
+    return from == std::string::npos ? "" : s.substr(from, to - from + 1);
+}
+std::vector<Mod> installed_mods() {
+    return {{"hello", "mods/hello", "Hello", "1", "somebody", "Says hello."}, {"old-one", "mods/old-one", "An old one", "1", "somebody", "There is a newer one."}};
+}
+static std::string g_index;
+std::string read_whole_file(const std::string &) { return g_index; }
 void apply_settings() {}
 void put_settings_into_game() {}
 }  // namespace port
@@ -33,10 +44,24 @@ int main(int argc, char **argv) {
     using namespace port;
     using namespace port::ui;
     const std::string to = argc > 1 ? std::string(argv[1]) + "/" : std::string();
+    const std::string hash(64, 'a');
+    g_index = "# a list\n[hello]\nname = Hello\nversion = 1\nauthor = somebody\nabout = Says hello.\nfile = " + hash + " 12 main.lua\nfile = " + hash + " 5 files/DATA/A.TXT\r\n[old-one]\n" +
+              "name = An old one\nversion = 2\nfile = " + hash + " 12 main.lua\n[new-one]\nname = A new one\nversion = 0.1\nauthor = somebody else\nabout = Not here yet.\nfile = " + hash + " 12 main.lua\n";
+    const std::vector<Offer> offers = read_index(g_index);
+    assert(offers.size() == 3 && offers[0].files.size() == 2 && offers[0].files[1].name == "files/DATA/A.TXT" && offers[0].files[1].size == 5 && offers[1].version == "2");
+    // names that lead out of the folder, a broken line: the whole mod is left out
+    for (const char *const bad : {"[../x]\nfile = a 1 main.lua", "[x]\nfile = a 1 ../settings.ini", "[x]\nfile = a 1 /a", "[x]\nfile = a 1 sdmc:/a", "[x]\nfile = a 99999999999 a", "[x]\nfile = a"})
+        assert(read_index(bad).empty());
     Launcher launcher;
     Canvas canvas(1280, 720);
     launcher.press(0);
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < 7; ++i) {
+        if (i == 6) {  // the list of mods to get
+            launcher.press(previous);
+            launcher.press(accept);
+            launcher.work();
+            launcher.press(down);
+        }
         launcher.draw(canvas);
         write(to + "launcher" + std::to_string(i) + ".ppm", canvas.pixels(), 1280, 720);
         launcher.press(next);

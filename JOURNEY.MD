@@ -335,3 +335,39 @@ night, 15 vehicles, 9 interiors; and six runs of 250 s from a cold start or a sa
   smaller copies of its picture, which it has not, so the game looks for the palette three blocks behind it.
 - The first word of "Kill convoy guards!" is black. The game draws a text's shadow first, and a colour code in the middle of the text leaves the
   shadow's black for the beginning of the text itself.
+
+### 2026-12-28: mods
+
+The launcher listed mods but could not load them. Now a mod is a folder with a `mod.ini` and any of three things: `files/` (whole files in place
+of the disc's), `data.lua` (changes files and texts before the game starts) and `main.lua` (runs with the game). **All of this was seen on the
+PC only. No `.nro` with it was built yet.**
+
+**The game runs the commands itself.** Lua does not imitate the game. Each time the game runs its scripts, the host puts a script thread of its own
+at the head of the list. Whenever that thread is about to take a command, Lua goes on until it wants one, and that command is written where the
+thread reads. The answer comes from the thread's own values. At the end of the turn the thread is taken out again, so no save game holds it. Three
+places in the game's code are enough for this (`config/probes.txt`). 805 commands are known; their numbers, names and
+kinds of values come from the modding community's list.
+
+**Changed files** take the place of the disc's when it is opened; the image stays as it is. One archive holds all models, and there two things
+went wrong:
+
+- A file behind the end of the image is out of reach, because the game keeps places in 20 bits. The disc has six copies of this archive to
+  spare the PS2's drive, so changed files go into the first ones.
+- With all copies pointed at the first archive, a new game stayed black. Three short runs told the reason: the game checks that a copy is as
+  large as the archive and somewhere else, and stops otherwise. A copy that is nowhere passes, and the game leaves it out by itself.
+
+Seen: a Cheetah with the model and textures of the Infernus, under the name "Not a Cheetah".
+
+**For people and their AI agents**, the tool got `ecstasy mod`: `check` reads the scripts without the game (syntax, names nobody defines, commands the
+game does not have, wrong number of values), `test` plays a new game with the mod in 40 s and leaves its messages, errors and pictures. The mods
+have a repository of their own, and the launcher a page that is to download them, each file checked against the SHA-256 of a list.
+
+**Learned while trying it:**
+
+- L1 + R1 looked like a good start for a mod's buttons, until the first mission passed itself: the game's scripts use L1. They never ask for L2, R2,
+  up or down, so the examples use L2 + R2.
+- Words before the first colour of a text were black in mods too (see above). The host puts `~w~` in front now.
+- Tests began in the middle of the first mission's shooting. The tool now passes it and puts the player into a street by day.
+
+**Open:** with the example `speedometer` the game stands still as soon as the player sits in a car. The same drive with `car-delivery` alone and with
+`fast-infernus` runs on.

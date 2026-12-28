@@ -31,19 +31,32 @@ impl Iso {
         Ok(data)
     }
 
-    /// Reads a file by its path on the disc; names compare without case and without the `;1` version.
-    pub fn read(&mut self, path: &str) -> Result<Vec<u8>> {
-        let (mut lba, mut size) = self.root;
-        let mut parts = path.split(['/', '\\']).filter(|p| !p.is_empty()).peekable();
-        while let Some(part) = parts.next() {
-            let dir = self.sectors(lba, size)?;
-            let (found, is_dir) = find(&dir, part).with_context(|| format!("{path} is not on the disc"))?;
-            if parts.peek().is_some() != is_dir {
-                bail!("{path} is not a file on the disc");
-            }
-            (lba, size) = found;
+    /// Finds a file or folder by its path on the disc; names compare without case and without the `;1` version.
+    fn find(&mut self, path: &str) -> Result<Record> {
+        let mut at = Record { name: String::new(), lba: self.root.0, size: self.root.1, folder: true };
+        for part in path.split(['/', '\\']).filter(|p| !p.is_empty()) {
+            let inside = if at.folder { records(&self.sectors(at.lba, at.size)?) } else { Vec::new() };
+            at = inside.into_iter().find(|r| r.name.eq_ignore_ascii_case(part)).with_context(|| format!("{path} is not on the disc"))?;
         }
-        self.sectors(lba, size)
+        Ok(at)
+    }
+
+    pub fn read(&mut self, path: &str) -> Result<Vec<u8>> {
+        let at = self.find(path)?;
+        if at.folder {
+            bail!("{path} is not a file on the disc");
+        }
+        self.sectors(at.lba, at.size)
+    }
+
+    /// The names in a folder, or nothing for a file.
+    pub fn list(&mut self, path: &str) -> Result<Option<Vec<String>>> {
+        let at = self.find(path)?;
+        if !at.folder {
+            return Ok(None);
+        }
+        let inside = records(&self.sectors(at.lba, at.size)?);
+        Ok(Some(inside.into_iter().map(|r| r.name + if r.folder { "/" } else { "" }).collect()))
     }
 }
 
@@ -52,7 +65,15 @@ fn extent(record: &[u8]) -> (u32, u32) {
     (u32_at(2), u32_at(10))
 }
 
-fn find(dir: &[u8], name: &str) -> Option<((u32, u32), bool)> {
+struct Record {
+    name: String,
+    lba: u32,
+    size: u32,
+    folder: bool,
+}
+
+fn records(dir: &[u8]) -> Vec<Record> {
+    let mut found = Vec::new();
     let mut at = 0usize;
     while at < dir.len() {
         let len = dir[at] as usize;
@@ -61,16 +82,16 @@ fn find(dir: &[u8], name: &str) -> Option<((u32, u32), bool)> {
             at = (at / SECTOR as usize + 1) * SECTOR as usize;
             continue;
         }
-        let record = dir.get(at..at + len)?;
-        let id = record.get(33..33 + record[32] as usize)?;
-        let id = String::from_utf8_lossy(id);
-        let plain = id.split(';').next().unwrap_or_default();
-        if plain.eq_ignore_ascii_case(name) {
-            return Some((extent(record), record[25] & 2 != 0));
+        let Some(record) = dir.get(at..at + len).filter(|r| len > 33 && r.len() >= 33 + r[32] as usize) else { break };
+        let id = String::from_utf8_lossy(&record[33..33 + record[32] as usize]).into_owned();
+        // the folder itself and the one above it are called 0 and 1
+        if id != "\0" && id != "\u{1}" {
+            let (lba, size) = extent(record);
+            found.push(Record { name: id.split(';').next().unwrap_or_default().into(), lba, size, folder: record[25] & 2 != 0 });
         }
         at += len;
     }
-    None
+    found
 }
 
 /// The program SYSTEM.CNF boots: `BOOT2 = cdrom0:\SLUS_123.45;1` gives `SLUS_123.45`.

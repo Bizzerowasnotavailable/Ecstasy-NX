@@ -1,5 +1,5 @@
 diff --git a/runtime/include/ps2/disc.hpp b/runtime/include/ps2/disc.hpp
-index 435e31e..4ffec6c 100644
+index 435e31e..3e2b8df 100644
 --- a/runtime/include/ps2/disc.hpp
 +++ b/runtime/include/ps2/disc.hpp
 @@ -24,6 +24,7 @@ bool open(const std::string &path);
@@ -10,8 +10,22 @@ index 435e31e..4ffec6c 100644
  bool ready(std::uint32_t sector, std::uint32_t count);
  // Sectors read since the start: the picture pace reads it once a refresh to see that the game is loading. Not part of a
  // save state.
+@@ -33,6 +34,13 @@ std::optional<Entry> find(const std::string &path, int layer);  // sceCdLayerSea
+ std::uint32_t layer1_start();
+ std::uint64_t sector_count();
+ 
++// For a port that changes files (CMake: PS2_PORT). put() gives these bytes sectors of their own, from `sector` on instead of what the image has
++// there, or behind its end (0), and returns the first one; place() says where a path lies from now on. A game looks a file up by its name, some
++// of them only once and early: `opened`, which every open() calls at its end, is the time for both.
++std::uint32_t put(std::vector<std::uint8_t> data, std::uint32_t sector = 0);
++void place(const std::string &path, const Entry &entry);
++extern std::function<void()> opened;
++
+ // Read SYSTEM.CNF's BOOT2 file from the open ISO without extracting it. Returns its guest path and exact ELF bytes.
+ // Host allocation limits: 64 KiB for SYSTEM.CNF and 128 MiB for the ELF (including non-loadable/debug data).
+ // On failure outputs are cleared and why explains the problem.
 diff --git a/runtime/src/disc.cpp b/runtime/src/disc.cpp
-index 62d6600..6378e09 100644
+index 62d6600..bf4ee20 100644
 --- a/runtime/src/disc.cpp
 +++ b/runtime/src/disc.cpp
 @@ -6,14 +6,22 @@
@@ -37,8 +51,11 @@ index 62d6600..6378e09 100644
  
  namespace ps2::disc {
  
-@@ -34,6 +42,112 @@ std::map<std::string, Entry> g_index1;
+@@ -32,8 +40,138 @@ std::map<std::string, Entry> g_index;
+ // copy of \BG\DATA, read its directory (whose sectors count from layer 1's start) and loaded its data from the wrong layer.
+ std::map<std::string, Entry> g_index1;
  bool g_walking_layer1 = false;
++std::map<std::uint32_t, std::vector<std::uint8_t>> g_put;  // instead of what the image has from this sector on (put())
  bool g_indexed = false;  // the reads while the file system is being read are not the game's
  
 +// The drive is told of a read a while before the game gets the data (ready(), at the read's start; read(), at its end), as a real one needs
@@ -93,7 +110,30 @@ index 62d6600..6378e09 100644
 +
 +    std::size_t fetch(std::uint64_t offset, void *out, std::size_t bytes) {  // one reader at a time: the image is one open file
 +        const std::lock_guard hold(file_);
-+        return g_reader(offset, out, bytes);
++        std::size_t got = g_reader(offset, out, bytes);
++        if (g_put.empty()) return got;
++        auto it = g_put.upper_bound(static_cast<std::uint32_t>(offset / kSector));
++        if (it != g_put.begin()) --it;
++        for (; it != g_put.end() && std::uint64_t{it->first} * kSector < offset + bytes; ++it) {
++            const std::uint64_t start = std::uint64_t{it->first} * kSector, a = std::max(offset, start), b = std::min(offset + bytes, start + it->second.size());
++            if (a >= b) continue;
++            const auto from = static_cast<std::size_t>(a - offset), n = static_cast<std::size_t>(b - a);
++            if (got < from) std::memset(static_cast<std::uint8_t *>(out) + got, 0, from - got);
++            std::memcpy(static_cast<std::uint8_t *>(out) + from, it->second.data() + (a - start), n);
++            got = std::max(got, from + n);
++        }
++        return got;
++    }
++
++    std::uint32_t put(std::vector<std::uint8_t> data, std::uint32_t sector) {
++        const std::lock_guard hold(file_);
++        data.resize(std::max<std::size_t>(1, (data.size() + kSector - 1) / kSector) * kSector);  // whole sectors, at least one
++        if (!sector) {
++            sector = static_cast<std::uint32_t>((g_size + kSector - 1) / kSector);
++            if (!g_put.empty()) sector = std::max(sector, g_put.rbegin()->first + static_cast<std::uint32_t>(g_put.rbegin()->second.size() / kSector));
++        }
++        g_put[sector] = std::move(data);
++        return sector;
 +    }
 +
 +private:
@@ -150,7 +190,7 @@ index 62d6600..6378e09 100644
  std::uint32_t u32(const std::uint8_t *p) {
      std::uint32_t v;
      std::memcpy(&v, p, 4);
-@@ -136,6 +250,7 @@ bool open_parts(const std::string &path) {
+@@ -136,6 +274,7 @@ bool open_parts(const std::string &path) {
              return false;
          }
          std::fprintf(stderr, "[disc] part %s%s: %lld bytes\n", path.c_str(), suffix, end);
@@ -158,7 +198,7 @@ index 62d6600..6378e09 100644
          parts.push_back({std::move(file), total, static_cast<std::uint64_t>(end)});
          total += static_cast<std::uint64_t>(end);
      }
-@@ -185,6 +300,7 @@ bool open(const std::string &path) {
+@@ -185,6 +324,7 @@ bool open(const std::string &path) {
          std::fclose(file);
          return false;
      }
@@ -166,7 +206,7 @@ index 62d6600..6378e09 100644
      // A second image (a disc swap) replaces the first: its file is closed once the reader no longer uses it, so it is neither
      // leaked nor kept locked.
      std::FILE *previous = g_file;
-@@ -203,6 +319,7 @@ bool open(const std::string &path) {
+@@ -203,12 +343,14 @@ bool open(const std::string &path) {
  }
  
  bool open(const std::string &name, std::uint64_t size, Reader reader, Probe probe) {
@@ -174,7 +214,30 @@ index 62d6600..6378e09 100644
      g_reader = std::move(reader);
      g_probe = std::move(probe);
      g_size = size;
-@@ -243,7 +360,7 @@ bool read(std::uint32_t sector, std::uint32_t count, void *out) {
+     g_layer1 = 0;  // a second image without a second layer must not keep the first one's
+     g_index.clear();
+     g_index1.clear();
++    g_put.clear();
+     g_indexed = false;
+     index_layer(16, 0);
+     std::uint8_t pvd[kSector];
+@@ -228,11 +370,15 @@ bool open(const std::string &name, std::uint64_t size, Reader reader, Probe prob
+                  static_cast<unsigned long long>(g_size / kSector), g_layer1);
+     g_indexed = true;
+     if (!os::env("PS2_DISC_CHECK").empty()) self_check();
++    if (opened) opened();
+     return true;
+ }
+ 
+ bool is_open() { return static_cast<bool>(g_reader); }
+ 
++std::function<void()> opened;
++std::uint32_t put(std::vector<std::uint8_t> data, std::uint32_t sector) { return ahead().put(std::move(data), sector); }
++
+ static std::atomic<std::uint64_t> g_sectors_read{0};
+ std::uint64_t sectors_read() { return g_sectors_read.load(std::memory_order_relaxed); }
+ 
+@@ -243,7 +389,7 @@ bool read(std::uint32_t sector, std::uint32_t count, void *out) {
      const std::size_t want = static_cast<std::size_t>(count) * kSector;
      if (cost::on()) cost::g_disc_bytes += want;
      const auto started = hitch::on() ? hitch::Clock::now() : hitch::Clock::time_point{};
@@ -183,7 +246,7 @@ index 62d6600..6378e09 100644
      if (hitch::on()) {  // PS2_HITCH_LOG=<ms>: a disc read that held the game up (one third of the limit, since a frame has other work too)
          const double ms = hitch::ms_since(started);
          if (ms > hitch::threshold_ms() / 3) std::fprintf(stderr, "[hitch] disc read of %u sectors at sector %u (%.1f MB) took %.1f ms\n", count, sector, want / 1048576.0, ms);
-@@ -289,6 +406,7 @@ void self_check() {
+@@ -289,6 +435,7 @@ void self_check() {
  }
  
  bool ready(std::uint32_t sector, std::uint32_t count) {
@@ -191,7 +254,16 @@ index 62d6600..6378e09 100644
      return !g_probe || g_probe(static_cast<std::uint64_t>(sector) * kSector, static_cast<std::size_t>(count) * kSector);
  }
  
-@@ -334,7 +452,7 @@ bool read_boot_file(const std::string &path, std::size_t limit, std::vector<std:
+@@ -305,6 +452,8 @@ std::string index_key(const std::string &raw) {
+ }
+ }
+ 
++void place(const std::string &path, const Entry &entry) { g_index[index_key(path)] = entry; }
++
+ std::optional<Entry> find(const std::string &raw) {
+     auto it = g_index.find(index_key(raw));
+     if (it == g_index.end()) return std::nullopt;
+@@ -334,7 +483,7 @@ bool read_boot_file(const std::string &path, std::size_t limit, std::vector<std:
      }
      out.resize(entry->size);
      // Boot is host I/O. Guest read() pads short sector reads with zeroes; here every file byte must be present.

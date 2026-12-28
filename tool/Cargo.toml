@@ -7,5 +7,8 @@ description = "Builds the Nintendo Switch version of GTA Tropical Edition (PS2 p
 
 [dependencies]
 anyhow = "1"
+crc32fast = "1"
+flate2 = "1"
+full_moon = { version = "3", default-features = false, features = ["lua54"] }
 sha2 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }

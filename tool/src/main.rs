@@ -3,6 +3,7 @@ mod explore;
 mod fetch;
 mod guard;
 mod iso;
+mod mods;
 mod profile;
 mod seeds;
 
@@ -27,10 +28,18 @@ usage: ecstasy <command> [options]
   profile <folder>   take the counts a recording .nro wrote (switch/ecstasy/pgo on the SD card) for the next build
   guard              check that the repository holds no game files
 
+for mods (check, index and commands work in any folder, without the game):
+  mod check [folder] what is wrong with a mod, or with all in the folder mods
+  mod test <folder>  play a new game with a mod (or several), without a window: what it prints, its errors, pictures
+  mod disc [path]    print a file of your disc, like DATA/HANDLING.CFG or TEXT/AMERICAN.GXT, or list a folder
+  mod commands       all commands of the game's scripts, with the values they take and give
+  mod index          write index.txt, the list the launcher downloads mods by
+
 options:
   --jobs N           compilers to run side by side (default: all cores but one)
   --rounds N         exploring rounds at most (default 6)
-  --frames N         frames per exploring run (default 3600)
+  --frames N         frames per exploring run (default 3600) or mod test (default 5400)
+  --press F:BUTTON   with mod test: press a button at frame F, F:BUTTON:N for N frames; can be given many times
   --copy-disc        copy the disc image into the SD card folder
   --record           with nro and package: the .nro that records a profile, slower than the normal one
 ";
@@ -72,7 +81,8 @@ impl Paths {
 pub struct Options {
     pub jobs: usize,
     pub rounds: u32,
-    pub frames: u32,
+    pub frames: Option<u32>,
+    pub presses: Vec<String>,
     pub copy_disc: bool,
     pub record: bool,
 }
@@ -233,6 +243,7 @@ fn setup(paths: &Paths) -> Result<()> {
     }
     apply_patches(paths)?;
     let third_party = paths.vendor.join("third_party");
+    fetch::install(&fetch::LUA, &paths.toolchain)?;
     fetch::install(&fetch::wgpu()?, &paths.toolchain)?;
     fetch::copy_tree(&paths.toolchain.join("wgpu"), &third_party.join("wgpu-native"))?;
     if cfg!(windows) {
@@ -416,7 +427,7 @@ fn package(paths: &Paths, options: &Options, disc: &Path) -> Result<()> {
 
 fn main() -> Result<()> {
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let mut options = Options { jobs: cores.saturating_sub(1).max(1), rounds: 6, frames: 3600, copy_disc: false, record: false };
+    let mut options = Options { jobs: cores.saturating_sub(1).max(1), rounds: 6, frames: None, presses: Vec::new(), copy_disc: false, record: false };
     let mut words = Vec::new();
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -424,7 +435,8 @@ fn main() -> Result<()> {
         match arg.as_str() {
             "--jobs" => options.jobs = number()? as usize,
             "--rounds" => options.rounds = number()?,
-            "--frames" => options.frames = number()?,
+            "--frames" => options.frames = Some(number()?),
+            "--press" => options.presses.push(args.next().context("--press needs FRAME:BUTTON")?),
             "--copy-disc" => options.copy_disc = true,
             "--record" => options.record = true,
             "-h" | "--help" => words.insert(0, "help".to_string()),
@@ -436,6 +448,9 @@ fn main() -> Result<()> {
     if command == "help" {
         print!("{USAGE}");
         return Ok(());
+    }
+    if command == "mod" {
+        return mods::run(&words[1..], &options);
     }
     let disc = || words.get(1).map(PathBuf::from).context("give the path of your disc image");
     let paths = Paths::find()?;

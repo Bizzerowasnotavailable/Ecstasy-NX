@@ -29,6 +29,13 @@ pub const SDL2_MINGW: Package = Package {
 };
 pub const SDL2_MINGW_DIR: &str = "SDL2-2.32.10/x86_64-w64-mingw32";
 
+/// The language of the mods' scripts; port/port.cmake names its folder.
+pub const LUA: Package = Package {
+    name: "lua",
+    url: "https://www.lua.org/ftp/lua-5.4.8.tar.gz",
+    sha256: "4f18ddae154e793e46eeab727c59ef1c0c0c2b744e7b94219710d76f530629ae",
+};
+
 macro_rules! wgpu {
     ($target:literal, $sha:literal) => {
         Package {
@@ -72,7 +79,8 @@ pub fn install(package: &Package, toolchain: &Path) -> Result<()> {
     }
     let downloads = toolchain.join("dl");
     fs::create_dir_all(&downloads)?;
-    let archive = downloads.join(format!("{}.zip", package.name));
+    let zipped = package.url.ends_with(".zip");
+    let archive = downloads.join(format!("{}.{}", package.name, if zipped { "zip" } else { "tar.gz" }));
     if !archive.is_file() || sha256(&archive)? != package.sha256 {
         println!("   downloading {}", package.name);
         let part = archive.with_extension("part");
@@ -89,7 +97,17 @@ pub fn install(package: &Package, toolchain: &Path) -> Result<()> {
         fs::rename(&part, &archive)?;
     }
     println!("   unpacking {}", package.name);
-    zip::ZipArchive::new(File::open(&archive)?)?.extract(&target)?;
+    if zipped {
+        zip::ZipArchive::new(File::open(&archive)?)?.extract(&target)?;
+    } else {
+        fs::create_dir_all(&target)?;
+        // tar comes with the same systems as curl; a relative path, because some take the C: of a full one for a computer's name
+        let from = Path::new("../dl").join(archive.file_name().context("no name")?);
+        let status = Command::new("tar").arg("-xzf").arg(from).current_dir(&target).status().context("tar not found")?;
+        if !status.success() {
+            bail!("cannot unpack {} ({status})", archive.display());
+        }
+    }
     fs::write(stamp, package.sha256)?;
     Ok(())
 }

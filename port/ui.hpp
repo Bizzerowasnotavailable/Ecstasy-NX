@@ -64,7 +64,7 @@ struct Row {
     int usual = 0;                   // the value while the file has none
     int least = 0, most = 1, step = 1;
     std::vector<std::string> names;  // what the values from `least` on are called; none: the number itself
-    std::string unit;                // behind the number
+    std::string unit;                // behind the number; of a line with something to do: what it says on the right
     int whole = 0;                   // this value is shown as 100 %, the others in proportion
     std::function<void()> act;       // for the accept button; with a setting: after each change
 };

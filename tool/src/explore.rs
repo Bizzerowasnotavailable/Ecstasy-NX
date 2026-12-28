@@ -14,7 +14,7 @@ const ROUTES: &[(&str, &[&str])] = &[
     ("mixed", &["cross", "triangle", "cross", "square", "cross", "r1", "cross", "circle", "cross", "left", "cross", "l1", "cross", "right"]),
 ];
 /// Frames between two buttons: a second. Cross skips the films and cutscenes, so the runs reach gameplay.
-const PRESS_EVERY: usize = 60;
+pub const PRESS_EVERY: usize = 60;
 
 struct Run {
     name: &'static str,
@@ -45,6 +45,12 @@ pub fn add_entries(file: &Path, new: impl IntoIterator<Item = String>) -> Result
     Ok(added)
 }
 
+/// The disc image `translate` was given.
+pub fn disc(paths: &Paths) -> Result<String> {
+    let disc = fs::read_to_string(paths.game.join("iso.txt")).context("nothing translated yet: run `ecstasy translate <disc.iso>`")?;
+    Ok(disc.trim().into())
+}
+
 fn start(paths: &Paths, options: &Options, disc: &str, name: &'static str, buttons: &[&str]) -> Result<Run> {
     let dir = paths.game.join("runs").join(name);
     for sub in ["vu0", "vu1", "shots"] {
@@ -54,11 +60,12 @@ fn start(paths: &Paths, options: &Options, disc: &str, name: &'static str, butto
         let _ = fs::remove_file(dir.join(old));
     }
     let log = fs::File::create(dir.join("run.log"))?;
+    let frames = options.frames.unwrap_or(3600);
     let mut c = Command::new(paths.work.join("native").join(exe("ps2run")));
-    c.arg(paths.program()?).args(["--disc", disc, "--frames", &options.frames.to_string(), "--frame-every", "300"]);
+    c.arg(paths.program()?).args(["--disc", disc, "--frames", &frames.to_string(), "--frame-every", "300"]);
     c.arg("--misses").arg(dir.join("misses.txt")).arg("--memcard").arg(dir.join("card.ps2")).arg("--frames-dir").arg(dir.join("shots"));
     c.args(["--press", "300:start"]);
-    for (i, frame) in (360..options.frames).step_by(PRESS_EVERY).enumerate() {
+    for (i, frame) in (360..frames).step_by(PRESS_EVERY).enumerate() {
         c.arg("--press").arg(format!("{frame}:{}", buttons[i % buttons.len()]));
     }
     c.env("PS2_VU_RECORD", dir.join("vu1")).env("PS2_VU0_RECORD", dir.join("vu0")).env("PS2_HW_SITES", dir.join("sites.txt"));
@@ -83,11 +90,11 @@ fn collect(from: &Path, to: &Path) -> Result<usize> {
 
 pub fn explore(paths: &Paths, options: &Options) -> Result<()> {
     println!("== exploring");
-    let disc = fs::read_to_string(paths.game.join("iso.txt")).context("nothing translated yet: run `ecstasy translate <disc.iso>`")?;
+    let disc = disc(paths)?;
     vurecomp(paths)?;
     for round in 1..=options.rounds {
         build_pc(paths, options)?;
-        let runs = ROUTES.iter().map(|(name, buttons)| start(paths, options, disc.trim(), name, buttons)).collect::<Result<Vec<_>>>()?;
+        let runs = ROUTES.iter().map(|(name, buttons)| start(paths, options, &disc, name, buttons)).collect::<Result<Vec<_>>>()?;
         let (mut misses, mut devices, mut programs) = (BTreeSet::new(), BTreeSet::new(), 0);
         for mut run in runs {
             let status = run.child.wait()?;

@@ -1,80 +1,91 @@
-<p align="center"><img src="assets/icon.png" width="256" alt="Ecstasy"></p>
+<p align="center"><img src="assets/icon.png" width="220" alt="Ecstasy"></p>
 
-# Ecstasy-NX
+<h1 align="center">Ecstasy-NX</h1>
 
-A static recompilation of **[GTA Tropical Edition (PS2 port)](https://libertycity.net/files/gta-vice-city/207326-gta-tropical-edition-ps2-port.html)**
-for the Nintendo Switch. The mod is a total conversion of GTA: Vice City by the Kishinev Group, brought to the PlayStation 2 by er1ch.
-Here its PS2 program is translated to C++ and compiled for the Switch, and it starts as native homebrew (`.nro`).
+<p align="center">
+  <a href="https://libertycity.net/files/gta-vice-city/207326-gta-tropical-edition-ps2-port.html"><b>GTA Tropical Edition (PS2 port)</b></a>
+  as native Nintendo Switch homebrew, by static recompilation
+</p>
 
-This project is made and tested for this one mod. It is not a general tool for PS2 games.
+<p align="center">
+  <a href="https://github.com/Bizzerowasnotavailable/Ecstasy-NX/actions/workflows/ci.yml"><img src="https://github.com/Bizzerowasnotavailable/Ecstasy-NX/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+</p>
 
-**This repository contains no game files, and never will.** No disc image, none of the game's assets, no translated game code, no finished `.nro`.
-You bring your own disc image of the mod, and the `.nro` is built on your own machine; everything made from the disc stays in folders git
-ignores. `ecstasy guard` and the CI check that.
+<p align="center">
+  <a href="#progress-and-roadmap">Progress and roadmap</a> · <a href="#mods">Mods</a> · <a href="#build">Build</a> · <a href="JOURNEY.MD">Journey</a>
+</p>
 
-## How it works
+The mod is a total conversion of GTA: Vice City by the Kishinev Group, brought to the PlayStation 2 by er1ch. Here its PS2 program is translated
+to C++ and compiled for the Switch. This is a recompilation of that one mod, not a general tool for PS2 games.
 
-1. The mod's own PS2 machine code is translated, instruction by instruction, to C++ (static recompilation). No game logic is
-   rewritten by hand. One number in it is corrected: the mod cannot load its own saves, on a PS2 either.
-2. The result runs headless on your PC to find code and vector unit programs the static pass cannot see.
-3. devkitA64 compiles the same C++ for the Switch. Drawing goes through deko3d, and the emulation, vector unit and drawing threads
-   each get a core of their own.
+> **No game files here, and there never will be.** No disc image, no assets, no translated game code, no finished `.nro`. You bring your own
+> disc image of the mod, and everything is built on your own machine. `ecstasy guard` and the CI check that.
 
-The recompiler and the console runtime come from [ps22switch](https://github.com/DevCrashDay/ps22switch), fetched at a pinned commit
-with the changes in [`patches/`](patches). It also stands in for the rest of the console: the sound processor, the graphics chip, the disc.
-Everything around it is one Rust program, [`tool/`](tool).
+## Progress and roadmap
 
-## Progress (2026-12-28)
+Playable in the Eden emulator, with sound, from a cold start through the first mission and into the city. A box is ticked once the result was
+seen, not when the code is written.
 
-It is playable in the Eden emulator, with sound, from a cold start through the first mission and into the city. It has not been tried on a console.
+**1. The game runs** ✅
 
-**Working, seen in Eden**
+- [x] The PS2 program translated to C++, compiled for the Switch
+- [x] Picture (deko3d), sound, controller, disc, memory card
+- [x] From a cold start through the first mission into the city, in Eden
+- [x] Missions 1 to 30, 15 vehicles, 9 interiors and all weather run for a while without a fault (by a script, on the PC)
 
-- Gameplay at full speed on an i7-7700 in every place measured (mostly 59 to 60 of 60 frames a second, single seconds at 56): the first mission, a
-  view along a whole street, the city by day. Also with 3x upscaling and anti-aliasing. The first eight seconds of the intro film run at 48 to 50.
-- Never faster than 100 % either; where a machine is too slow, "Hold full speed" draws fewer pictures instead of slowing the game down
-- Launcher, menu in the game (L3 + R3), speed display, quick save and quick load
-- The game's settings are kept in a file and survive a quick load; the memory card can be saved more than once
-- Wide screen fills a 16:9 screen
-- Anti-aliasing and upscaling (2x, 3x), each switched on and off while the game runs
+**2. Fast and comfortable** 🔧 nearly done
 
-**Left to do**
+- [x] Full speed in gameplay on an i7-7700, also with 3x upscaling and anti-aliasing; never faster than 100 %
+- [x] A launcher before the game, a menu in it (L3 + R3) with quick save and quick load
+- [x] Real wide screen, upscaling (2x, 3x), anti-aliasing, each switched while the game runs
+- [x] Settings are kept, also what is changed in the game's own menu
+- [x] The mod's own saves can be loaded (on the PC)
+- [ ] The same in Eden: needs the next `.nro`
+- [ ] The first 8 seconds of the intro film at full speed (48 to 50 of 60 now)
 
-- The first seconds of the intro film
-- Try the game's own saves in Eden. Loading them works in the PC test build since today, from the menu and at the start; an `.nro` with it
-  was not built yet
-- Load mods; the launcher only lists them so far
-- Play the missions to their end (all were started and run for a while by a script, without a fault)
-- Try it on a console
+**3. Mods** 🔧 in work
 
-How it got here, with all measurements: [JOURNEY.MD](JOURNEY.MD).
+- [x] Lua scripts that run the game's own commands (on the PC)
+- [x] Changed data: handling, texts, whole files, single models in the archives (on the PC)
+- [x] `ecstasy mod check` and `ecstasy mod test`
+- [ ] The first Switch build with mods, tried in Eden
+- [ ] Downloading mods in the launcher: written, not tried yet
+- [ ] A mod made from start to end by an AI agent that has only the guide
 
-## Launcher, menu, settings
+**4. Proven**
 
-A launcher comes up before the game. In the game, pressing both sticks (L3 + R3) opens the same pages:
+- [ ] On a real console: speed, memory, controllers, sound
+- [ ] The story played to its end
 
-- **Picture:** anti-aliasing (on or off), upscaling (off, 2x, 3x), a crisp or soft filter, the picture's shape, a speed display
-- **Game:** wide screen, brightness, trails, subtitles, radar and HUD, as in the game's own menu. With wide screen on, the game draws
-  for a 16:9 screen and the picture fills all of it; with it off, it stays 4:3.
-- **Speed and sound:** "Hold full speed" draws fewer pictures where a place is too much for the machine, instead of slow motion. The game never
-  runs faster than on a PS2 either way. Volume, and whether the launcher comes up at all (hold L at the start to see it again).
-- **Menu**, in the game only: quick save and quick load
+## Mods
 
-Everything is kept in `settings.ini` next to the program, also what is changed in the game's own menu. The page "Mods" lists the folders in
-`mods`; loading them is not built yet.
+Mods live in a repository of their own: **[Ecstasy-NX-Mods](https://github.com/Bizzerowasnotavailable/Ecstasy-NX-Mods)**. It has examples and
+a guide that an AI agent can follow from an idea to a pull request.
 
-## What you need
+- **Scripts in Lua.** 805 commands of the game's own script language are there as functions, and the game itself runs them:
+  `game.create_car(141, x, y, z)`.
+- **Changed game data.** Handling, texts, whole files, single models in the archives. A mod says what to change, and the change happens in the
+  player's own copy when the game starts.
+- **Getting them.** The launcher's page "Get mods" downloads from the repository and checks every file. Your own go into `mods/<name>/` next to
+  the program; the page "Mods" switches them on.
 
-- Windows, Linux or macOS, and about 10 GB of free space
-- [Rust](https://rustup.rs), git, CMake 3.20 or newer, ninja, curl
-- [devkitPro](https://devkitpro.org/wiki/Getting_Started) with `switch-dev` and `switch-sdl2`; set `DEVKITPRO` to its folder
-- Linux and macOS: clang 17 or newer and the SDL2 development package (Windows gets both downloaded, with their checksums verified)
-- your own disc image of [the mod](https://libertycity.net/files/gta-vice-city/207326-gta-tropical-edition-ps2-port.html)
+Mods are made and tested on a PC:
 
-On Windows without Visual Studio, use Rust's GNU toolchain: `rustup toolchain install stable-x86_64-pc-windows-gnu`, then
-`cargo +stable-x86_64-pc-windows-gnu` in place of `cargo` below.
+```
+ecstasy mod check mods/my-mod     what is wrong with it, without the game
+ecstasy mod test mods/my-mod      plays the game with it, without a window: messages, errors, pictures
+ecstasy mod disc DATA/HANDLING.CFG    prints a file of your disc
+ecstasy mod commands              all commands with their values
+```
 
 ## Build
+
+You need about 10 GB of free space and
+
+- Windows, Linux or macOS with [Rust](https://rustup.rs), git, CMake 3.20 or newer, ninja and curl
+- [devkitPro](https://devkitpro.org/wiki/Getting_Started) with `switch-dev`, `switch-sdl2` and `switch-curl`; set `DEVKITPRO` to its folder
+- Linux and macOS: clang 17 or newer and the SDL2 development package. Windows gets both downloaded, with their checksums verified.
+- your own disc image of [the mod](https://libertycity.net/files/gta-vice-city/207326-gta-tropical-edition-ps2-port.html)
 
 ```
 cargo build --release
@@ -82,14 +93,36 @@ cargo build --release
 ./target/release/ecstasy build path/to/the-mod.iso --copy-disc
 ```
 
-Copy `out/switch` to the root of the SD card. On a console, start `ecstasy.nro` with title takeover (hold R while starting a game).
-In the Eden emulator, copy it to the emulated SD card (`sdmc/switch/ecstasy/`) and open `ecstasy.nro`.
+Then copy `out/switch` to the root of the SD card.
 
-`ecstasy` without arguments lists the single steps.
+- **Console:** start `ecstasy.nro` with title takeover (hold R while starting a game).
+- **Eden:** copy it to the emulated SD card (`sdmc/switch/ecstasy/`) and open `ecstasy.nro`.
+
+On Windows without Visual Studio, use Rust's GNU toolchain: `rustup toolchain install stable-x86_64-pc-windows-gnu`, then
+`cargo +stable-x86_64-pc-windows-gnu` in place of `cargo`. `ecstasy` without arguments lists the single steps.
+
+## How it works
+
+1. The mod's own PS2 machine code is translated to C++, instruction by instruction. No game logic is rewritten by hand. One number in it is
+   corrected: the mod cannot load its own saves, on a PS2 either.
+2. The result runs headless on your PC to find code and vector unit programs that the static pass cannot see.
+3. devkitA64 compiles the same C++ for the Switch. Drawing goes through deko3d; the emulation, vector unit and drawing threads get a core each.
+
+The recompiler and the console runtime come from [ps22switch](https://github.com/DevCrashDay/ps22switch), fetched at a pinned commit with the
+changes in [`patches/`](patches). It also stands in for the rest of the console: sound processor, graphics chip, disc.
+
+| Folder | What is in it |
+|---|---|
+| [`tool/`](tool) | The program `ecstasy`, in Rust: builds everything, checks and tests mods |
+| [`port/`](port) | Launcher, menu, settings, mods |
+| [`patches/`](patches) | The changes to ps22switch |
+| [`config/`](config) | The places in the game that the port listens to |
+
+How it got here, with all measurements and mistakes: [JOURNEY.MD](JOURNEY.MD).
 
 ## License
 
-GPL-3.0-or-later, like ps22switch. The license covers the code in this repository only, not the mod or the game it is based on. This
-project is not affiliated with the authors of the mod, with any game publisher or with any console maker.
+GPL-3.0-or-later, like ps22switch. It covers the code in this repository only, not the mod or the game it is based on. This project is not
+affiliated with the authors of the mod, with any game publisher or with any console maker.
 
-The launcher and the menu use the typeface Aileron by Sora Sagano (CC0).
+The launcher and the menu use the typeface Aileron by Sora Sagano (CC0). Mods run on [Lua](https://www.lua.org) (MIT), fetched when building.

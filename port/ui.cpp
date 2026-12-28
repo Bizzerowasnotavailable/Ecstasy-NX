@@ -297,7 +297,8 @@ void Book::draw(Canvas &canvas, int x, int y, int w, int h) const {
         int share = -1;
         const int now = r.setting.empty() ? 0 : std::clamp(setting(r.setting, r.usual), r.least, r.most);
         if (!r.names.empty()) value = r.names[now - r.least];
-        else if (!r.setting.empty()) {
+        else if (r.setting.empty()) value = r.unit;
+        else {
             value = std::to_string(r.whole ? (now * 100 + r.whole / 2) / r.whole : now) + r.unit;
             share = (now - r.least) * 200 / std::max(r.most - r.least, 1);
         }

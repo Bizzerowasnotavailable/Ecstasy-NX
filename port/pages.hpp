@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include "mods.hpp"
 #include "ui.hpp"
 
 namespace port {
@@ -12,8 +13,6 @@ ui::Page picture_page();
 ui::Page game_page(bool running);  // the game's own settings; running: only those that the game takes over at once
 ui::Page speed_page(bool running);
 ui::Page mods_page();
-
-// The folders in mods/, by name.
-std::vector<std::string> mod_folders();
+std::string about_mod(const Mod &mod);
 
 }  // namespace port
