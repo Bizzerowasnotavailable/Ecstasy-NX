@@ -1,5 +1,6 @@
-//! Runs the PC build headless to find what the static pass cannot see: entry points reached only through computed jumps, and the
-//! vector unit programs the game uploads. The Switch has no compiler, so everything has to be found here.
+//! Runs the PC build headless to find what the static pass cannot see: entry points reached only through computed jumps, the vector
+//! unit programs the game uploads, and the loads and stores that reach a device or a mirror of memory instead of memory itself. The
+//! Switch has no compiler, so everything has to be found here.
 use crate::{build_pc, eerecomp, exe, vurecomp, Options, Paths};
 use anyhow::{Context, Result};
 use std::collections::BTreeSet;
@@ -49,7 +50,7 @@ fn start(paths: &Paths, options: &Options, disc: &str, name: &'static str, butto
     for sub in ["vu0", "vu1", "shots"] {
         fs::create_dir_all(dir.join(sub))?;
     }
-    for old in ["misses.txt", "card.ps2"] {
+    for old in ["misses.txt", "sites.txt", "card.ps2"] {
         let _ = fs::remove_file(dir.join(old));
     }
     let log = fs::File::create(dir.join("run.log"))?;
@@ -60,7 +61,7 @@ fn start(paths: &Paths, options: &Options, disc: &str, name: &'static str, butto
     for (i, frame) in (360..options.frames).step_by(PRESS_EVERY).enumerate() {
         c.arg("--press").arg(format!("{frame}:{}", buttons[i % buttons.len()]));
     }
-    c.env("PS2_VU_RECORD", dir.join("vu1")).env("PS2_VU0_RECORD", dir.join("vu0"));
+    c.env("PS2_VU_RECORD", dir.join("vu1")).env("PS2_VU0_RECORD", dir.join("vu0")).env("PS2_HW_SITES", dir.join("sites.txt"));
     let child = c.stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log).spawn().context("cannot start the PC build")?;
     Ok(Run { name, dir, child })
 }
@@ -87,19 +88,23 @@ pub fn explore(paths: &Paths, options: &Options) -> Result<()> {
     for round in 1..=options.rounds {
         build_pc(paths, options)?;
         let runs = ROUTES.iter().map(|(name, buttons)| start(paths, options, disc.trim(), name, buttons)).collect::<Result<Vec<_>>>()?;
-        let (mut misses, mut programs) = (BTreeSet::new(), 0);
+        let (mut misses, mut devices, mut programs) = (BTreeSet::new(), BTreeSet::new(), 0);
         for mut run in runs {
             let status = run.child.wait()?;
             let log = String::from_utf8_lossy(&fs::read(run.dir.join("run.log"))?).into_owned();
             let halted = log.lines().find_map(|l| l.strip_prefix("[ee] halted: ")).unwrap_or("ran to the end");
             println!("   round {round}, {}: {halted} ({status})", run.name);
             misses.extend(tokens(&run.dir.join("misses.txt")));
+            devices.extend(tokens(&run.dir.join("sites.txt")));
             programs += collect(&run.dir.join("vu1"), &paths.game.join("vu1"))?;
             programs += collect(&run.dir.join("vu0"), &paths.game.join("vu0"))?;
         }
         let found = add_entries(&paths.game.join("entries.txt"), misses)?;
-        println!("   round {round}: {found} new entry points, {programs} new vector programs");
-        if found > 0 {
+        // Code that meets a device where the translation expects memory leaves for the interpreter: right, only slower. So a new place
+        // is worth another translation, but not another round of its own.
+        let places = add_entries(&paths.game.join("sites.txt"), devices)?;
+        println!("   round {round}: {found} new entry points, {programs} new vector programs, {places} new places that reach a device");
+        if found > 0 || places > 0 {
             eerecomp(paths)?;
         }
         if programs > 0 {

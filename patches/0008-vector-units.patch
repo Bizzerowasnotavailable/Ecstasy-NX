@@ -1,0 +1,694 @@
+diff --git a/recomp/vurecomp_gen.cpp b/recomp/vurecomp_gen.cpp
+index c3b225f..569e9e3 100644
+--- a/recomp/vurecomp_gen.cpp
++++ b/recomp/vurecomp_gen.cpp
+@@ -309,24 +309,21 @@ Upper upper(std::uint32_t hi, bool flags_live, bool exact = false, FlagMode mode
+             }
+             slow += std::format("uv[{}] = {}; ", i, e);
+         }
+-        u.pre += std::format("const bool uslow = __builtin_expect(vu::v4::tops(ub & {}) != 0u, 0); if (uslow) {{ {}}} ", lane_mask(d), slow);
++        // Looked at behind the lower instruction (u.post), together with the flags: one test for the usual case. The operands are copies.
++        const std::string marked = std::format("vu::v4::any(ub & {})", lane_mask(d));
+         // The flags of a dead site (nothing reads its MAC or low status bits) are only its sticky status bits. A result of the
+         // four-lane helpers has no exponent of 255, so of those it can only add the sticky zero and sign bits (0xC0): once the status
+         // holds both, as it does in nearly every call, there is nothing to add. A result from fp:: above can set the sticky overflow bit
+         // too, so after it the site always does its sticky work.
+-        const auto lane_flags = [&]() {
+-            if (flags_live || late_flags) return set_flags("uv", d);
+-            return std::format("if (__builtin_expect(uslow || (r.status & 0xC0u) != 0xC0u, 0)) {}", set_flags("uv", d));
+-        };
+-        if (target == 0) {
+-            u.post = "{ " + lane_flags() + "} ";
+-            u.sets_flags = true;
+-            return u;
+-        }
+-        if (d == 0xF) u.post += std::format("vstore({}, uv); ", dst);
+-        else u.post += std::format("vstore({0}, vsel(vload({0}), uv, {1})); ", dst, lane_mask(d));
+-        u.sets_flags = flags;
+-        if (flags && flags_out) u.post += lane_flags();
++        const std::string store = target == 0 ? std::string()
++                                : d == 0xF    ? std::format("vstore({}, uv); ", dst)
++                                              : std::format("vstore({0}, vsel(vload({0}), uv, {1})); ", dst, lane_mask(d));
++        const bool with_flags = target == 0 || (flags && flags_out);
++        if (!with_flags || flags_live || late_flags)
++            u.post += std::format("if (__builtin_expect({}, 0)) {{ {}}} {}{}", marked, slow, store, with_flags ? set_flags("uv", d) + " " : std::string());
++        else  // kSticky0: the status lacks one of the two bits (generate())
++            u.post += std::format("if (__builtin_expect(({0}) | kSticky0, 0)) {{ if ({0}) {{ {1}}} {2}{3} }} else {{ {2}}} ", marked, slow, store, set_flags("uv", d));
++        u.sets_flags = target == 0 || flags;
+         return u;
+     }
+     if (vector) {
+@@ -1305,7 +1302,7 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
+     std::string init_qp;
+     if (any_exit && any_q_pipe) init_qp += "    fl.q_ready = fl.t + start.q_wait;\n";
+     if (any_exit && any_p_pipe) init_qp += "    fl.p_ready = fl.t + start.p_wait;\n";
+-    std::string o = head + std::string(late_flags ? "    FlagPipeV fl;\n" : "    FlagPipe fl;\n") + std::string("    fl.start(r);\n    bool pend = false, pendj = false, ending = false;\n    std::uint32_t jpc = 0;\n    (void)pend;\n    (void)pendj;\n    (void)ending;\n    (void)jpc;\n") +
++    std::string o = head + std::string(late_flags ? "    FlagPipeV fl;\n" : p.unit == 0 && !any_exit ? "    FlagPipe0 fl;\n" : "    FlagPipe fl;\n") + std::string("    fl.start(r);\n    bool pend = false, pendj = false, ending = false;\n    std::uint32_t jpc = 0;\n    (void)pend;\n    (void)pendj;\n    (void)ending;\n    (void)jpc;\n") +
+                     (moved ? std::format("    auto &start = {};\n    auto &packet = start.packet;\n    (void)packet;\n    const std::uint32_t start_pc = start.pc;\n    (void)start_pc;\n    fl.t = start.cycle;\n{}    const std::uint32_t sh = (start_pc - {}u) & {}u;\n    (void)sh;\n{}",
+                                          lazy ? "*start_p" : "vu::entry()", init_qp, p.entry & kMask, kMask,
+                                          any_constant ? "    const std::uint8_t *const code = start.code;\n" : "")
+@@ -1375,7 +1372,57 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
+     };
+     bool any_back = false;
+     for (std::uint32_t pc : pcs) any_back = any_back || back(pc) || wrap_back(pc);
+-    if (p.unit == 0 || any_back) o += "    std::uint32_t steps = 0;\n";
++    // A VU0 program counts its pairs one by one, to stop where the interpreter does (1000000), and looks at the host's stop switch every 256.
++    // Only one that can go round has to: without a way back to a pair it already ran it ends after as many as it has. Those counts were two
++    // conditional branches in front of every pair.
++    const bool counted = p.unit == 0 && [&] {
++        if (dyn) return true;
++        std::map<std::uint32_t, std::vector<std::uint32_t>> to;
++        std::set<std::uint32_t> entered{p.entry & kMask};  // pairs that something other than the pair in front goes to
++        for (std::uint32_t pc : pcs)
++            if (lowers[pc].branch) entered.insert(lowers[pc].target & kMask);
++        for (std::uint32_t pc : pcs) {
++            const std::uint32_t prev = (pc - 8u) & kMask, next = (pc + 8u) & kMask;
++            bool goes_on = true;
++            if (in.count(prev)) {  // the pair can be a delay slot
++                const std::uint32_t phi = word(p.code, prev + 4);
++                const Lower &pl = lowers[prev];
++                if (!(phi & 0x80000000u) && pl.jump) return true;
++                if (!(phi & 0x80000000u) && pl.branch && in.count(pl.target & kMask)) {
++                    to[pc].push_back(pl.target & kMask);
++                    if (ps2::vu::is_unconditional(word(p.code, prev))) goes_on = false;
++                }
++                if (phi & 0x40000000u) goes_on = false;  // the end of the program
++            }
++            if ((goes_on || entered.count(pc)) && in.count(next)) to[pc].push_back(next);
++        }
++        std::map<std::uint32_t, int> seen;  // 1: on the way here, 2: done
++        for (std::uint32_t start : pcs) {
++            if (seen[start]) continue;
++            std::vector<std::pair<std::uint32_t, std::size_t>> way{{start, 0}};
++            seen[start] = 1;
++            while (!way.empty()) {
++                auto &[pc, k] = way.back();
++                const auto &next = to[pc];
++                if (k == next.size()) {
++                    seen[pc] = 2;
++                    way.pop_back();
++                    continue;
++                }
++                const std::uint32_t t = next[k++];
++                if (seen[t] == 1) return true;
++                if (!seen[t]) seen[t] = 1, way.push_back({t, 0});
++            }
++        }
++        return false;
++    }();
++    if (counted || any_back) o += "    std::uint32_t steps = 0;\n";
++    // A VU0 program's flag sites that nothing reads only add the sticky zero and sign bits, which go from 0 to 1 and stay: when the status
++    // has both at the start, as it does in nearly every call, no site of the program has anything to do.
++    const bool status_kept = p.unit == 0 && std::none_of(pcs.begin(), pcs.end(), [&](std::uint32_t pc) {
++        return !(word(p.code, pc + 4) & 0x80000000u) && (word(p.code, pc) >> 25) == 0x15u;  // FSSET
++    });
++    if (status_kept) o += "    const bool kSticky0 = (r.status & 0xC0u) != 0xC0u;\n    (void)kSticky0;\n";
+     if (dyn) o += "    const Vu0Regs saved = r;\n    std::uint8_t saved_mem[4096];\n    std::memcpy(saved_mem, mem, sizeof saved_mem);\n";
+     if (!delay.empty()) o += "    std::uint16_t bk = 0, next_bk = 0;\n    unsigned bi = 0;\n    (void)bk;\n    (void)next_bk;\n    (void)bi;\n";
+     // An instruction whose stall depends on the path that led to it reads the pipeline state index `st` the edges set.
+@@ -1630,7 +1677,7 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
+             if (!(hi & 0x80000000u) && l.supported) body += l.after_upper;
+         }
+         std::string stop;
+-        if (p.unit == 0) {
++        if (counted) {
+             stop = std::format("if (steps >= 1000000u) {{ std::fprintf(stderr, \"[vu0] program at 0x{:04X} did not end\\n\"); return; }} ", p.entry);
+             stop += "if (!(steps & 255u) && vu::stopped()) return; ++steps; ";
+         }
+@@ -1764,6 +1811,7 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
+         o += std::format("    vu::give_up(1, {}, steps);\n    return;\n", addr(p.entry & kMask));
+     }
+     o += "dispatch:\n    vu::interpret(1, jpc);\n    return;\n}\n\n";
++    if (!status_kept) replace_all(o, "kSticky0", "((r.status & 0xC0u) != 0xC0u)");
+     // A FlagPipeV program with a flag site: its body becomes a template on kSticky (see above), the copy with kSticky true is called
+     // through a cold function of its own (_c), so the copy that runs stays as small as the body was without the sticky work.
+     const bool sticky_split = late_flags && o.find(", kSticky>(") != std::string::npos;
+diff --git a/runtime/include/ps2/vu.hpp b/runtime/include/ps2/vu.hpp
+index 44cd025..7e48314 100644
+--- a/runtime/include/ps2/vu.hpp
++++ b/runtime/include/ps2/vu.hpp
+@@ -425,6 +425,15 @@ PS2_VU4 unsigned tops(u32x4 m) {
+ #endif
+ }
+ 
++// Is any lane of a mask set (its lanes are all ones or all zeros)?
++PS2_VU4 bool any(u32x4 m) {
++#if defined(__aarch64__)
++    return vmaxvq_u32((uint32x4_t)m) != 0u;
++#else
++    return tops(m) != 0u;
++#endif
++}
++
+ // fp::flush: a denormal is a zero with its sign.
+ PS2_VU4 u32x4 flush(u32x4 x) { return x & ((u32x4)((x & 0x7F800000u) != 0u) | 0x80000000u); }
+ 
+@@ -434,17 +443,28 @@ PS2_VU4 u32x4 flush(u32x4 x) { return x & ((u32x4)((x & 0x7F800000u) != 0u) | 0x
+ // upstream merge; the exact versions below cost Tekken 5's fights about 2 ms of the emulation thread a frame (52-54 instead of
+ // 60 fps, PS2_EE_SAMPLE on Practice, Dragon's Nest, 2026-12-07). PS2_VU4_EXACT (compile time) or the environment variable
+ // of the same name (run time) selects the exact ones, which the hardware tests (vu/games-triace) need to match bit for bit.
++// Nothing is flushed by hand here: FPCR.FZ is set on the threads that run this (place_thread, system.cpp), and with it the adder and the
++// multiplier take a denormal as the zero with its sign and give that zero in place of a denormal result. Doing it again took three
++// instructions per operand and four per result, more than half of an instruction of the unit.
+ PS2_VU4 u32x4 add_flushed_rn(u32x4 a, u32x4 b, u32x4 &bad) {
+     const u32x4 r = (u32x4)vaddq_f32((float32x4_t)a, (float32x4_t)b);
+     bad |= (u32x4)((r & 0x7F800000u) == 0x7F800000u);
+-    return flush(r);
++    return r;
+ }
+ PS2_VU4 u32x4 mul_flushed_rn(u32x4 a, u32x4 b, u32x4 &bad) {
+     const u32x4 r = (u32x4)vmulq_f32((float32x4_t)a, (float32x4_t)b);
+     bad |= (u32x4)((r & 0x7F800000u) == 0x7F800000u);
+-    return flush(r);
++    return r;
+ }
+ #endif
++// flush() for an operand of the adder or the multiplier
++PS2_VU4 u32x4 operand(u32x4 x) {
++#if defined(__aarch64__) && !defined(PS2_VU4_EXACT)
++    return x;
++#else
++    return flush(x);
++#endif
++}
+ // fp::add of two operands that went through flush().
+ // noinline: the exact path is reached only under PS2_VU4_EXACT; keeping it out of line stops every
+ // compiled VU0 body from carrying both implementations (measured 2026-12-11: Tekken 5 Practice gate
+@@ -518,19 +538,28 @@ template <bool K> PS2_VU4 u32x4 fl(u32x4 x, [[maybe_unused]] u32x4 m) {
+ #if defined(PS2_VU4_CHECK_KNOWN)
+     if (K && __builtin_reduce_or((u32x4)(flush(x) != x) & m)) known_flush_miss(x);
+ #endif
+-    return K ? x : flush(x);
++    return K ? x : operand(x);
++}
++
++// The product inside a MADD or MSUB. With the host's own arithmetic an infinity or a NaN in it is one in the sum too, so the sum's test finds both.
++PS2_VU4 u32x4 mul_inner(u32x4 a, u32x4 b, [[maybe_unused]] u32x4 &bad) {
++#if defined(__aarch64__) && !defined(PS2_VU4_EXACT)
++    return (u32x4)vmulq_f32((float32x4_t)a, (float32x4_t)b);
++#else
++    return mul_flushed(a, b, bad);
++#endif
+ }
+ 
+-PS2_VU4 u32x4 add(u32x4 a, u32x4 b, u32x4 &bad) { return add_flushed(flush(a), flush(b), bad); }
+-PS2_VU4 u32x4 sub(u32x4 a, u32x4 b, u32x4 &bad) { return add_flushed(flush(a), flush(b) ^ 0x80000000u, bad); }
+-PS2_VU4 u32x4 mul(u32x4 a, u32x4 b, u32x4 &bad) { return mul_flushed(flush(a), flush(b), bad); }
++PS2_VU4 u32x4 add(u32x4 a, u32x4 b, u32x4 &bad) { return add_flushed(operand(a), operand(b), bad); }
++PS2_VU4 u32x4 sub(u32x4 a, u32x4 b, u32x4 &bad) { return add_flushed(operand(a), operand(b) ^ 0x80000000u, bad); }
++PS2_VU4 u32x4 mul(u32x4 a, u32x4 b, u32x4 &bad) { return mul_flushed(operand(a), operand(b), bad); }
+ PS2_VU4 u32x4 madd(u32x4 acc, u32x4 a, u32x4 b, u32x4 &bad) {
+-    const u32x4 product = mul(a, b, bad);
+-    return add_flushed(flush(acc), product, bad);
++    const u32x4 product = mul_inner(operand(a), operand(b), bad);
++    return add_flushed(operand(acc), product, bad);
+ }
+ PS2_VU4 u32x4 msub(u32x4 acc, u32x4 a, u32x4 b, u32x4 &bad) {
+-    const u32x4 product = mul(a, b, bad);
+-    return add_flushed(flush(acc), product ^ 0x80000000u, bad);
++    const u32x4 product = mul_inner(operand(a), operand(b), bad);
++    return add_flushed(operand(acc), product ^ 0x80000000u, bad);
+ }
+ 
+ // The same with the K arguments (KS, KT: the operands; KA: the accumulator). With all of them false these are the ones above.
+@@ -538,11 +567,11 @@ template <bool KS, bool KT> PS2_VU4 u32x4 add_k(u32x4 a, u32x4 b, u32x4 &bad, u3
+ template <bool KS, bool KT> PS2_VU4 u32x4 sub_k(u32x4 a, u32x4 b, u32x4 &bad, u32x4 m) { return add_flushed(fl<KS>(a, m), fl<KT>(b, m) ^ 0x80000000u, bad); }
+ template <bool KS, bool KT> PS2_VU4 u32x4 mul_k(u32x4 a, u32x4 b, u32x4 &bad, u32x4 m) { return mul_flushed(fl<KS>(a, m), fl<KT>(b, m), bad); }
+ template <bool KA, bool KS, bool KT> PS2_VU4 u32x4 madd_k(u32x4 acc, u32x4 a, u32x4 b, u32x4 &bad, u32x4 m) {
+-    const u32x4 product = mul_k<KS, KT>(a, b, bad, m);
++    const u32x4 product = mul_inner(fl<KS>(a, m), fl<KT>(b, m), bad);
+     return add_flushed(fl<KA>(acc, m), product, bad);
+ }
+ template <bool KA, bool KS, bool KT> PS2_VU4 u32x4 msub_k(u32x4 acc, u32x4 a, u32x4 b, u32x4 &bad, u32x4 m) {
+-    const u32x4 product = mul_k<KS, KT>(a, b, bad, m);
++    const u32x4 product = mul_inner(fl<KS>(a, m), fl<KT>(b, m), bad);
+     return add_flushed(fl<KA>(acc, m), product ^ 0x80000000u, bad);
+ }
+ 
+diff --git a/runtime/include/ps2/vu_ops.hpp b/runtime/include/ps2/vu_ops.hpp
+index 52b47cf..5bb6218 100644
+--- a/runtime/include/ps2/vu_ops.hpp
++++ b/runtime/include/ps2/vu_ops.hpp
+@@ -1338,21 +1338,17 @@ PS2_VU_INLINE void flags(Vu0Regs &r, v4u v, unsigned dest) {
+ }
+ #elif defined(__aarch64__)
+ PS2_VU_INLINE void flags(Vu0Regs &r, v4u v, unsigned dest) {
+-    static constexpr uint32x4_t bits = {8u, 4u, 2u, 1u};
++    // Every lane of every mask picks a bit of its own, so one sum over the lanes collects the three of them: zero in bits 0 to 3, sign in 4 to 7,
++    // overflow in 12 to 15, as they stand in the MAC register.
++    static constexpr uint32x4_t zb = {0x8u, 0x4u, 0x2u, 0x1u}, sb = {0x80u, 0x40u, 0x20u, 0x10u}, ob = {0x8000u, 0x4000u, 0x2000u, 0x1000u};
+     const uint32x4_t x = (uint32x4_t)v;
+     const uint32x4_t zm = vceqq_u32(vandq_u32(x, vdupq_n_u32(0x7F800000u)), vdupq_n_u32(0u));
+     const uint32x4_t sm = vcltq_s32(vreinterpretq_s32_u32(x), vdupq_n_s32(0));
+-    const uint32x4_t om = vceqq_u32(vandq_u32(x, vdupq_n_u32(0x7FFFFFFFu)), vdupq_n_u32(0x7FFFFFFFu));
+-    const std::uint32_t z = vaddvq_u32(vandq_u32(zm, bits)) & dest;
+-    const std::uint32_t s = vaddvq_u32(vandq_u32(sm, bits)) & dest;
+-    const std::uint32_t o = vaddvq_u32(vandq_u32(om, bits)) & dest;
+-    r.mac = z | (s << 4) | (o << 12);
+-    std::uint32_t status = r.status & 0xFF0u;
+-    if (z) status |= 0x1u;
+-    if (s) status |= 0x2u;
+-    if (o) status |= 0x8u;
+-    status |= (status & 0xFu) << 6;
+-    r.status = (status & ~0x30u) | (r.status & 0x30u);
++    const uint32x4_t om = vceqq_u32(vorrq_u32(x, vdupq_n_u32(0x80000000u)), vdupq_n_u32(0xFFFFFFFFu));
++    const std::uint32_t mac = vaddvq_u32(vorrq_u32(vorrq_u32(vandq_u32(zm, zb), vandq_u32(sm, sb)), vandq_u32(om, ob))) & (dest * 0x1011u);
++    r.mac = mac;
++    const std::uint32_t low = ((mac & 0x000Fu) ? 1u : 0u) | ((mac & 0x00F0u) ? 2u : 0u) | ((mac & 0xF000u) ? 8u : 0u);
++    r.status = (r.status & 0xFF0u) | low | (low << 6);
+ }
+ #else
+ PS2_VU_INLINE void flags(Vu0Regs &r, v4u v, unsigned dest) {
+@@ -1514,6 +1510,77 @@ struct FlagPipe {
+     }
+ };
+ 
++// The same pipeline for a compiled VU0 program, which starts and ends inside one call: no hop to another function carries it on, so it
++// has no register latencies, and what was there before the program is one value each instead of eight filled slots. A game calls such
++// programs thousands of times a frame (a collision test), and clearing and filling the tables of FlagPipe was a good part of a short one.
++struct FlagPipe0 {
++    std::uint32_t t = vu::kStartCycle;
++    std::uint32_t mac_ts[8], mac_v[8], status_v[8], clip_ts[8], clip_v[8];  // slot n & 7 holds the n-th setting
++    unsigned mh = 0, ch = 0;                                                // settings so far
++    std::uint32_t mac0 = 0, status0 = 0, clip0 = 0;                         // the flags the program starts with
++    std::uint32_t q_value = 0, q_ready = 0;
++    bool q_pending = false;
++    std::uint32_t p_ready = 0;
++
++    PS2_VU_INLINE void start(const Vu0Regs &r) {
++        mac0 = r.mac;
++        status0 = r.status;
++        clip0 = r.clip;
++    }
++    PS2_VU_INLINE void flush_q(Vu0Regs &r) {
++        if (!q_pending) return;
++        r.q = q_value;
++        q_pending = false;
++    }
++    PS2_VU_INLINE std::uint32_t begin_q(Vu0Regs &r) {
++        flush_q(r);
++        return r.q;
++    }
++    PS2_VU_INLINE void end_q(Vu0Regs &r, std::uint32_t before, std::uint32_t latency) {
++        q_value = r.q;
++        r.q = before;
++        q_ready = t + latency;
++        q_pending = true;
++    }
++    PS2_VU_INLINE void sync_q(Vu0Regs &r) {
++        if (q_pending && t >= q_ready) flush_q(r);
++    }
++    PS2_VU_INLINE void set_mac(std::uint32_t mac, std::uint32_t status) {
++        const unsigned i = mh++ & 7u;
++        mac_ts[i] = t;
++        mac_v[i] = mac;
++        status_v[i] = status;
++    }
++    PS2_VU_INLINE void set_clip(std::uint32_t clip, std::uint32_t at) {
++        const unsigned i = ch++ & 7u;
++        clip_ts[i] = at;
++        clip_v[i] = clip;
++    }
++    PS2_VU_INLINE void force_mac(std::uint32_t mac, std::uint32_t status) {
++        set_mac(mac, status);
++        mac_ts[(mh - 1) & 7u] = t - 4u;
++    }
++    // The newest setting that is four cycles old, as in FlagPipe::mac_slot(); 8: none of the last eight is, and there were fewer than eight
++    static PS2_VU_INLINE unsigned slot(const std::uint32_t (&ts)[8], unsigned n, std::uint32_t now) {
++        for (unsigned k = 1; k <= 8 && k <= n; ++k)
++            if (ts[(n - k) & 7u] + 4u <= now) return (n - k) & 7u;
++        return n < 8 ? 8u : n & 7u;
++    }
++    PS2_VU_INLINE std::uint32_t mac() const {
++        const unsigned i = slot(mac_ts, mh, t);
++        return i < 8 ? mac_v[i] : mac0;
++    }
++    PS2_VU_INLINE std::uint32_t status() const {
++        const unsigned i = slot(mac_ts, mh, t);
++        return i < 8 ? status_v[i] : status0;
++    }
++    PS2_VU_INLINE std::uint32_t status_low() const { return status() & 0xFu; }
++    PS2_VU_INLINE std::uint32_t clip() const {
++        const unsigned i = slot(clip_ts, ch, t);
++        return i < 8 ? clip_v[i] : clip0;
++    }
++};
++
+ // The MAC and status flags of a compiled VU1 program, worked out where they are read instead of where they are set
+ // (recomp/vurecomp_gen.cpp). Used for programs that read the MAC flags (FMAND, FMEQ, FMOR) but never the
+ // status register (no FSAND, FSEQ, FSOR, FSSET): there the status is only seen after the program, by the next program or
+diff --git a/runtime/src/dmac.cpp b/runtime/src/dmac.cpp
+index d556ab1..8f5abf9 100644
+--- a/runtime/src/dmac.cpp
++++ b/runtime/src/dmac.cpp
+@@ -303,6 +303,15 @@ void finish(int ch) {
+ 
+ void spr_to_ram(Channel &c, std::uint32_t qwc) {
+     const bool wrap = mfifo_channel() >= 0;
++    // Into main memory in one piece (the usual case): at most two copies, as the scratchpad's end wraps to its start
++    const std::uint32_t bytes = qwc * 16u, to = c.madr & (kRamSize - 16u);
++    if (!wrap && !g_watch_on && bytes <= kScratchpadSize && !(c.madr & 0x80000000u) && (c.madr & 0x7FFF0000u) != 0x11000000u && bytes <= kRamSize - to && !(c.sadr & 15u)) {
++        const std::uint32_t at = c.sadr & (kScratchpadSize - 1), first = std::min(bytes, kScratchpadSize - at);
++        std::memcpy(g_ram + to, g_spr + at, first);
++        if (bytes > first) std::memcpy(g_ram + to + first, g_spr, bytes - first);
++        c.sadr = (c.sadr + bytes) & (kScratchpadSize - 1);
++        return;
++    }
+     for (std::uint32_t i = 0; i < qwc; ++i) {
+         const std::uint32_t at = wrap ? ring(c.madr + i * 16) : c.madr + i * 16;
+         std::memcpy(target(at), g_spr + ((c.sadr + i * 16) & (kScratchpadSize - 1)), 16);
+diff --git a/runtime/src/vif.cpp b/runtime/src/vif.cpp
+index 48b05a5..2e14203 100644
+--- a/runtime/src/vif.cpp
++++ b/runtime/src/vif.cpp
+@@ -944,76 +944,201 @@ void decode(int unit, std::uint32_t cmd) {
+     }
+ }
+ 
+-// `base` is the stream position of words[0], for the history.
+-std::size_t run(int unit, const std::uint32_t *words, std::size_t count, std::uint64_t base) {
+-    const bool vu_thread = on_vu_thread();
+-    const bool side = unit == 1 && vu_thread;  // the vector thread's own copy of VIF1
+-    const Ctx c{side ? g_vu_side : g_units[unit], vu_thread, unit == 1 && gs::queue::vu_active() && !vu_thread};
+-    Unit &u = c.u;
++// Bits of data per quadword of an UNPACK, by the low four bits of its command byte (VN, VL): unpack_words()
++constexpr std::uint8_t kUnpackBits[16] = {32, 16, 8, 16, 64, 32, 16, 32, 96, 48, 24, 48, 128, 64, 32, 16};
++
++// VIF1 as the emulation thread follows it while the vector thread does the work (Ctx::dry): returns how many words were taken.
++std::size_t follow_run(const std::uint32_t *words, std::size_t count) {
++    constexpr int unit = 1;
++    Unit &u = g_units[1];
++    const Ctx c{u, false, true};
+     std::size_t pos = 0;
+-    if (c.dry) {
+-        while (pos < count && !u.stalled) {
+-            const std::uint32_t cmd = words[pos];
+-            if (!cmd) {
+-                ++pos;
+-                continue;
+-            }
+-            const std::size_t start = pos + 1;
+-            const std::uint32_t op = (cmd >> 24) & 0x7Fu;
+-            if ((op & 0x60u) == 0x60u) {
+-                const std::uint32_t need = data_words(cmd, u);
+-                if (start + need > count) {
+-                    decode(unit, cmd);
+-                    break;
+-                }
+-                u.code = cmd;
+-                if ((cmd & 0x80000000u) && !(u.err & 1u)) {
+-                    u.stat |= kStatInt | kStatVis;
+-                    u.stalled = true;
+-                    hw::intc_raise(5u);
+-                }
+-                // Run the unpack on the dry buffer so this shadow copy tracks the row registers the
+-                // vector thread's kernels update (modes 2/3); unpack() itself skips modes 0/1 when dry.
+-                // Without this the emulation thread's VIF1 row state stays at its initial value while
+-                // the vector thread's copy advances (dma/vif-stmod on hardware).
+-                unpack(unit, cmd, words + start, c);
+-                pos = start + need;
+-                continue;
+-            }
+-            if (op == 0x10 || op == 0x11 || op == 0x13) {
+-                u.code = cmd;
+-                if ((cmd & 0x80000000u) && !(u.err & 1u)) {
+-                    u.stat |= kStatInt | kStatVis;
+-                    u.stalled = true;
+-                    hw::intc_raise(5u);
+-                }
+-                pos = start;
+-                continue;
+-            }
+-            if (op == 0x14 || op == 0x15 || op == 0x17) {
++    // This walk only has to know where the next command is and what a few of them set; a game's display lists hold tens of thousands of
++    // commands a frame, nearly all of them the five below. They are done here with as few tests as possible; everything else, and
++    // every command with the interrupt bit, goes on to the code behind them, which holds the rules.
++    // An UNPACK takes data for every quadword it writes (no fill writes) and leaves the row registers alone
++    const auto simple_unpack = [&u] {
++        const std::uint32_t wl = write_length(u);
++        return u.mode < 2u && wl <= cycle_length(u, wl);
++    };
++    bool quick = simple_unpack();
++    while (pos < count && !u.stalled) {
++        const std::uint32_t cmd = words[pos], byte = cmd >> 24;  // the command with its interrupt bit
++        if (byte - 0x60u < 0x20u && quick) {
++            const std::uint32_t num = (((cmd >> 16) - 1u) & 0xFFu) + 1u;
++            const std::size_t next = pos + 1 + ((num * kUnpackBits[byte & 15u] + 31u) >> 5);
++            if (next <= count) [[likely]] {
+                 u.code = cmd;
+-                u.top = u.tops;
+-                u.itop = u.itops;
+-                u.dbf = !u.dbf;
+-                u.tops = u.base + (u.dbf ? u.ofst : 0);
+-                if ((cmd & 0x80000000u) && !(u.err & 1u)) {
+-                    u.stat |= kStatInt | kStatVis;
+-                    u.stalled = true;
+-                    hw::intc_raise(5u);
+-                }
+-                pos = start;
++                u.num = 0;
++                pos = next;
+                 continue;
+             }
++        } else if (byte == 0x01u) {
++            u.code = cmd;
++            u.cycle = cmd & 0xFFFFu;
++            quick = simple_unpack();
++            ++pos;
++            continue;
++        } else if (byte == 0x05u) {
++            u.code = cmd;
++            u.mode = cmd & 3u;
++            quick = simple_unpack();
++            ++pos;
++            continue;
++        } else if (byte == 0x07u) {
++            u.code = cmd;
++            u.mark = cmd & 0xFFFFu;
++            u.stat |= kStatMrk;
++            ++pos;
++            continue;
++        }
++        if (!cmd) {
++            ++pos;
++            continue;
++        }
++        const std::size_t start = pos + 1;
++        const std::uint32_t op = (cmd >> 24) & 0x7Fu;
++        if ((op & 0x60u) == 0x60u) {
+             const std::uint32_t need = data_words(cmd, u);
+             if (start + need > count) {
+                 decode(unit, cmd);
+                 break;
+             }
+-            execute(unit, cmd, words + start, c);
++            u.code = cmd;
++            if ((cmd & 0x80000000u) && !(u.err & 1u)) {
++                u.stat |= kStatInt | kStatVis;
++                u.stalled = true;
++                hw::intc_raise(5u);
++            }
++            // Run the unpack on the dry buffer so this shadow copy tracks the row registers the
++            // vector thread's kernels update (modes 2/3); unpack() itself skips modes 0/1 when dry.
++            // Without this the emulation thread's VIF1 row state stays at its initial value while
++            // the vector thread's copy advances (dma/vif-stmod on hardware).
++            unpack(unit, cmd, words + start, c);
+             pos = start + need;
++            continue;
++        }
++        if (op == 0x10 || op == 0x11 || op == 0x13) {
++            u.code = cmd;
++            if ((cmd & 0x80000000u) && !(u.err & 1u)) {
++                u.stat |= kStatInt | kStatVis;
++                u.stalled = true;
++                hw::intc_raise(5u);
++            }
++            pos = start;
++            continue;
++        }
++        if (op == 0x14 || op == 0x15 || op == 0x17) {
++            u.code = cmd;
++            u.top = u.tops;
++            u.itop = u.itops;
++            u.dbf = !u.dbf;
++            u.tops = u.base + (u.dbf ? u.ofst : 0);
++            if ((cmd & 0x80000000u) && !(u.err & 1u)) {
++                u.stat |= kStatInt | kStatVis;
++                u.stalled = true;
++                hw::intc_raise(5u);
++            }
++            pos = start;
++            continue;
++        }
++        const std::uint32_t need = data_words(cmd, u);
++        if (start + need > count) {
++            decode(unit, cmd);
++            break;
+         }
+-        return pos;
++        execute(unit, cmd, words + start, c);
++        quick = simple_unpack();
++        pos = start + need;
++    }
++    return pos;
++}
++
++// VIF1 on the vector thread: the commands a display list consists of (UNPACK without a mask and without fill writes, STCYCL, STMOD, MARK) with as few
++// tests as they need. The rules are those of execute() and unpack(), which do everything else. Not with a second executing thread
++// (g_pipe), a trace or a statistic: run() asks for those.
++std::size_t run_side(const std::uint32_t *words, std::size_t count, std::uint64_t base, const Ctx &c) {
++    constexpr int unit = 1;
++    Unit &u = g_vu_side;
++    History &h = g_hist[2];
++    std::uint8_t *const mem = vu_data(unit);
++    std::size_t pos = 0;
++    std::uint32_t wl = 0, skip = 0;
++    bool quick = false;
++    const auto new_cycle = [&] {
++        wl = write_length(u);
++        const std::uint32_t cl = cycle_length(u, wl);
++        quick = wl <= cl;
++        skip = cl - wl;
++    };
++    const auto skipping = [&] { return (u.cycle & 0xFFu) > wl; };
++    new_cycle();
++    while (pos < count && !u.stalled) {
++        const std::uint32_t cmd = words[pos], byte = cmd >> 24;  // the command with its interrupt bit
++        if (byte - 0x60u < 0x0Fu && quick) {                     // V4-5, the last of the sixteen formats, is not among them
++            const std::uint32_t num = (((cmd >> 16) - 1u) & 0xFFu) + 1u;
++            const std::size_t next = pos + 1 + ((num * kUnpackBits[byte & 15u] + 31u) >> 5);
++            if (next <= count) [[likely]] {
++                const bool in_buffer = (cmd >> 15) & 1u;
++                if (u.vu_pending && !(in_buffer && u.ofst != 0 && skipping())) flush_vu(unit);
++                h.last[h.head++ & 7u] = {cmd, static_cast<std::uint32_t>(next - pos - 1), base + pos};
++                u.code = cmd;
++                kFastUnpack[u.mode][byte & 3u][(byte >> 2) & 3u][(cmd >> 14) & 1u](mem, 1023u, (cmd & 0x3FFu) + (in_buffer ? u.tops : 0u), wl, skip,
++                                                                                 reinterpret_cast<const std::uint8_t *>(words + pos + 1), num, u.row);
++                u.num = 0;
++                pos = next;
++                continue;
++            }
++        } else if (byte == 0x01u) {
++            h.last[h.head++ & 7u] = {cmd, 0, base + pos};
++            u.code = cmd;
++            u.cycle = cmd & 0xFFFFu;
++            new_cycle();
++            if (u.vu_pending && !skipping()) flush_vu(unit);
++            ++pos;
++            continue;
++        } else if (byte == 0x05u) {
++            if (u.vu_pending && !skipping()) flush_vu(unit);
++            h.last[h.head++ & 7u] = {cmd, 0, base + pos};
++            u.code = cmd;
++            u.mode = cmd & 3u;
++            ++pos;
++            continue;
++        } else if (byte == 0x07u) {
++            if (u.vu_pending) flush_vu(unit);
++            h.last[h.head++ & 7u] = {cmd, 0, base + pos};
++            u.code = cmd;
++            u.mark = cmd & 0xFFFFu;
++            u.stat |= kStatMrk;
++            ++pos;
++            continue;
++        } else if (!cmd) {
++            ++pos;
++            continue;
++        }
++        const std::size_t start = pos + 1;
++        const std::uint32_t need = data_words(cmd, u);
++        if (start + need > count) {
++            decode(unit, cmd);
++            break;
++        }
++        h.last[h.head++ & 7u] = {cmd, need, base + pos};
++        execute(unit, cmd, words + start, c);
++        pos = start + need;
+     }
++    return pos;
++}
++
++// `base` is the stream position of words[0], for the history.
++std::size_t run(int unit, const std::uint32_t *words, std::size_t count, std::uint64_t base) {
++    const bool vu_thread = on_vu_thread();
++    const bool side = unit == 1 && vu_thread;  // the vector thread's own copy of VIF1
++    const Ctx c{side ? g_vu_side : g_units[unit], vu_thread, unit == 1 && gs::queue::vu_active() && !vu_thread};
++    Unit &u = c.u;
++    std::size_t pos = 0;
++    if (c.dry) return follow_run(words, count);
++    static const bool counting = std::getenv("PS2_VIF_STATS") != nullptr;
++    if (side && !g_pipe && !counting && !vu::g_vu_split && !g_trace_vif1.load(std::memory_order_relaxed)) return run_side(words, count, base, c);
+     History &h = g_hist[side ? 2 : unit];
+     while (pos < count && !u.stalled) {
+         const std::uint32_t cmd = words[pos];
+@@ -1145,7 +1270,18 @@ void transfer_words(int unit, const std::uint32_t *words, std::uint32_t count) {
+         take_ticket(words, count & ~kTicketWords);
+         return;
+     }
+-    if (shadow(unit)) gs::queue::vu().post(gs::queue::kVif1, count, 0, words, count * 4);
++    if (shadow(unit)) {
++        gs::queue::vu().post(gs::queue::kVif1, count, 0, words, count * 4);
++        Unit &u = g_units[1];
++        if (u.pending_size() == 0 && !u.stalled) [[likely]] {  // the usual packet: nothing is left over from the one before
++            g_hist[1].received += count;
++            if (const std::size_t pos = follow_run(words, count); pos < count) {
++                u.pending.assign(words + pos, words + count);
++                u.pending_head = 0;
++            }
++            return;
++        }
++    }
+     Unit &u = state(unit);
+     g_hist[hist_index(unit)].received += count;
+     if (u.pending_size() == 0 && !u.stalled) {
+diff --git a/runtime/src/vu_micro.cpp b/runtime/src/vu_micro.cpp
+index 97ff895..1fbb601 100644
+--- a/runtime/src/vu_micro.cpp
++++ b/runtime/src/vu_micro.cpp
+@@ -2452,19 +2452,25 @@ void vu0_vi_written(unsigned reg) {
+     run_reference(0, g_cpu.vu0.tpc);
+ }
+ 
++// The usual VCALLMS: the program is compiled and none of the switches that watch VU0 is on. A function of its own, small enough to save no
++// registers: a game's collision test comes here thousands of times a frame. False: run() has to look closer.
++signed char g_vu0_watched = -1;  // not looked up yet
++bool run_vu0_compiled(std::uint32_t address) {
++    if (g_vu0_watched) [[unlikely]] {
++        if (g_vu0_watched < 0)
++            g_vu0_watched = std::getenv("PS2_VU0_STATS") != nullptr || std::getenv("PS2_VU0_VERIFY") != nullptr || std::getenv("PS2_VU0_INTERPRET") != nullptr;
++        if (g_vu0_watched) return false;
++    }
++    const Vu0Entry &e = g_vu0_entries[(address & 4095u) >> 3];
++    if (e.generation != g_generation[0] || !e.function || vu0_polling()) return false;
++    e.function(g_cpu.vu0, g_vu0_mem);
++    return true;
++}
++
+ void run(int n, std::uint32_t address) {
+     if (n == 0) {
+         if (vu0_polling()) return;
+-        static const bool slow = std::getenv("PS2_VU0_STATS") != nullptr ||
+-                                 std::getenv("PS2_VU0_VERIFY") != nullptr ||
+-                                 std::getenv("PS2_VU0_INTERPRET") != nullptr;
+-        if (!slow) [[likely]] {
+-            const Vu0Entry &e = g_vu0_entries[(address & 4095u) >> 3];
+-            if (e.generation == g_generation[0] && e.function) [[likely]] {
+-                e.function(g_cpu.vu0, g_vu0_mem);
+-                return;
+-            }
+-        }
++        if (run_vu0_compiled(address)) return;
+         static const bool report = [] {
+             if (std::getenv("PS2_VU0_STATS") || std::getenv("PS2_VU0_VERIFY")) ps2::os::at_exit([] {
+                 std::fprintf(stderr, "[vu0] compiled %llu interpreted %llu checked %llu mismatches %llu\n",
+@@ -2620,7 +2626,9 @@ void run_reference(int n, std::uint32_t address) {
+ 
+ namespace ps2 {
+ 
+-void vcallms(Cpu &, std::uint32_t address) { vu::run(0, address); }
++void vcallms(Cpu &, std::uint32_t address) {
++    if (!vu::run_vu0_compiled(address)) vu::run(0, address);
++}
+ 
+ }
+ 

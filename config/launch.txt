@@ -12,3 +12,5 @@ PS2_LOOK=0
 # What a call to the game's sound driver costs the sound processor besides the driver's own work, in microseconds. The intro film asks the
 # driver in a loop where the sound is; answered at once, it did so 666 times a frame, more often than a console can answer
 PS2_IOP_RPC_USEC=50
+# No recording of the controller for a replay: it takes a checksum of the memory for every picture, 2 % of the emulation thread
+PS2_RECORD=0

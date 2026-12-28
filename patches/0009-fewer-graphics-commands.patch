@@ -1,0 +1,670 @@
+diff --git a/runtime/src/gs/gpu/gpu.cpp b/runtime/src/gs/gpu/gpu.cpp
+index 4426e0f..e5a0bf2 100644
+--- a/runtime/src/gs/gpu/gpu.cpp
++++ b/runtime/src/gs/gpu/gpu.cpp
+@@ -566,20 +566,52 @@ inline void set_clut_key(int i, std::uint64_t key) {
+ }
+ inline std::uint64_t clut_state_hash() { return g_clut_hash; }
+ 
+-inline void clut_invalidate_range(const Range &r, std::uint8_t planes = 3u) {
+-    bool any = false;
+-    for (int i = 0; i < 32; ++i) {
+-        if (g_clut_state[i].key && g_clut_state[i].range.overlaps(r.lo, r.hi)) {
+-            set_clut_key(i, 0);
+-            any = true;
++// A set of the 16384 blocks (256 bytes) of graphics memory
++struct BlockSet {
++    std::uint64_t bits[kMemorySize / 256 / 64] = {};
++    // fn(word, bits) for the blocks that the bytes lo .. hi - 1 lie in; a range past the end of the memory goes on at its start
++    template <typename Fn> static void words(const Range &r, Fn &&fn) {
++        if (r.lo >= r.hi) return;
++        std::uint64_t block = r.lo >> 8, left = std::min<std::uint64_t>(((r.hi - 1) >> 8) - block + 1, kMemorySize / 256);
++        while (left) {
++            const std::uint64_t at = block & 63u, n = std::min<std::uint64_t>(64 - at, left);
++            fn(static_cast<std::uint32_t>(block >> 6) & 255u, (n == 64 ? ~0ull : (1ull << n) - 1) << at);
++            block += n;
++            left -= n;
+         }
+     }
+-    (void)planes;
+-    if (any) g_clut_reuse.clear();
++    void add(const Range &r) {
++        words(r, [this](std::uint32_t w, std::uint64_t m) { bits[w] |= m; });
++    }
++    bool overlaps(const Range &r) const {
++        std::uint64_t hit = 0;
++        words(r, [&](std::uint32_t w, std::uint64_t m) { hit |= bits[w] & m; });
++        return hit != 0;
++    }
++};
++// Where the palettes of g_clut_state and of every slot that g_clut_reuse remembers were read from
++BlockSet g_clut_memory;
++
++inline void clut_memory_of_state() {
++    g_clut_memory = BlockSet{};
++    for (const ClutBand &b : g_clut_state)
++        if (b.key) g_clut_memory.add(b.range);
++}
++
++// The memory `r` is written. The slots remembered by g_clut_reuse are known by where their palettes lay, so they must go when any of those
++// places changes. Asking only the 32 bands of the last loads forgot the older ones: a palette written over an older one's place was then found
++// there with the old colours.
++inline void clut_invalidate_range(const Range &r, std::uint8_t = 3u) {
++    if (!g_clut_memory.overlaps(r)) return;
++    for (int i = 0; i < 32; ++i)
++        if (g_clut_state[i].key && (g_clut_state[i].range.overlaps(r.lo, r.hi) || r.hi > kMemorySize || g_clut_state[i].range.hi > kMemorySize)) set_clut_key(i, 0);
++    g_clut_reuse.clear();
++    clut_memory_of_state();
+ }
+ 
+ inline void clut_reset_reuse() {
+     g_clut_reuse.clear();
++    clut_memory_of_state();
+     g_clut_alloc = g_clut_slot;
+ }
+ 
+@@ -1308,7 +1340,7 @@ struct CacheEntry {
+     std::uint32_t offset, words;
+     std::size_t bytes;
+     std::uint64_t used;
+-    std::uint64_t uid;  // a number no other entry ever had: two uploads that find the same entry uploaded the same bytes (the decode cache's identities)
++    std::uint64_t id;  // bytes_id() of the bytes (the decode cache's identities)
+ };
+ 
+ WGPUBuffer g_cache = nullptr;
+@@ -1320,7 +1352,8 @@ std::unordered_multimap<std::uint64_t, CacheEntry *> g_cache_index;
+ std::unordered_map<std::uint64_t, std::uint32_t> g_cache_seen;
+ std::uint32_t g_cache_head = 0;
+ std::uint64_t g_serial = 1;
+-std::uint64_t g_cache_uids = 0, g_cache_uid = 0;  // entries made so far; the uid of the entry the last cache_find / cache_insert gave
++std::uint64_t g_cache_id = 0;  // the id of the entry the last cache_find / cache_insert gave
++std::uint64_t bytes_id(const std::uint8_t *p, std::size_t n);
+ 
+ std::uint64_t content_key(const std::uint8_t *p, std::size_t n) {
+     std::uint64_t h = static_cast<std::uint64_t>(n) * 0x9E3779B97F4A7C15ull;
+@@ -1347,7 +1380,7 @@ bool cache_find(std::uint64_t key, const std::uint8_t *bytes, std::size_t n, std
+         if (e.bytes != n || std::memcmp(g_cache_copy.data() + e.offset, bytes, n) != 0) continue;
+         e.used = g_serial;
+         offset = e.offset;
+-        g_cache_uid = e.uid;
++        g_cache_id = e.id;
+         return true;
+     }
+     return false;
+@@ -1385,8 +1418,8 @@ bool cache_insert(std::uint64_t key, const std::uint8_t *bytes, std::size_t n, s
+     std::memcpy(to, bytes, n);
+     post::drain();
+     wt::write(g_queue, g_cache, static_cast<std::uint64_t>(offset) * 4, to, static_cast<std::uint64_t>(words) * 4);
+-    g_cache_ring.push_back({key, offset, words, n, g_serial, ++g_cache_uids});
+-    g_cache_uid = g_cache_uids;
++    g_cache_id = bytes_id(bytes, n);
++    g_cache_ring.push_back({key, offset, words, n, g_serial, g_cache_id});
+     g_cache_index.emplace(key, &g_cache_ring.back());
+     if (g_cap2_on) {
+         const auto begin = reinterpret_cast<const std::uint8_t *>(to);
+@@ -1526,17 +1559,20 @@ bool rendered(const Range &r) {
+ // Decoded textures stay in the first part of the decoded buffer (kCachedWords) across batches, submits and frames, and are used again while what
+ // they were decoded from is unchanged. "Unchanged" is decided by identities, the idea of the card path's texture identities (hwcache.cpp) written
+ // again here for the painter: every 256-byte block of graphics memory has a number that is equal when its bytes are equal.
+-// - A host-to-local upload gives every block it writes completely a number made of where it wrote and which bytes: the upload cache's entry when
+-//   the bytes are in it (found there byte for byte), a hash of the bytes when the upload is too small for that cache, else a new number. So the same
+-//   upload again gives the same number whatever happened in between. A block it writes in part (an edge of the rectangle, or a format that keeps
+-//   bits of the word: 24-bit, 8H, 4HL, 4HH) mixes its old number in.
++// - A host-to-local upload gives every block it writes completely a number made of which part of the upload it is and of the upload's bytes (a
++//   64-bit hash of all of them; a new number for more than 256 KB). So the same upload again gives the same number whatever happened in between.
++//   A block it writes in part (an edge of the rectangle, or a format that keeps bits of the word: 24-bit, 8H, 4HL, 4HH) mixes its old number in.
++//   The first 64 bytes of a block, its first column, have a number of their own by the same rules: a palette of 16 colours lies in them, and games
++//   send only that much (Vice City: 8 x 3 pixels), which left the number of the block depending on what lay there before.
+ // - A draw, a local-to-local copy and a loaded state give every page they write a number nobody had (whole pages, a superset of what they write:
+ //   cheaper than blocks for the full-screen passes). Pages last written by a draw or a copy hold pictures: textures there are decoded per submit as
+ //   before (the transient part of the buffer) and not kept.
+ // - A palette load gives the groups of 16 entries it writes in its slot a number made of its parameters and the numbers of the blocks it reads; the
+ //   slot starts as a copy of the slot before it, as the load program does.
+-// A decoded texture is found again by its set-up words (base, width, format, size, palette format and start, TEXA, AEM), the folded numbers of every
+-// block its texels lie in and the numbers of the palette groups it reads. The numbers change in the order of the command stream: an upload or a palette
++// A decoded texture is found again by its set-up words (width, format, size, palette format and start, TEXA, AEM), the folded numbers of every
++// block its texels lie in and the numbers of the palette groups it reads. None of them says where in graphics memory the texture lies: an upload
++// counts its blocks from its own base, and so do a palette load and a texture. RenderWare hands out graphics memory anew for every picture, so the same
++// texture lies somewhere else a moment later. The numbers change in the order of the command stream: an upload or a palette
+ // load when it is queued (emit_all dispatches every queued one before the batch whose decodes are then planned), a draw after its batch, a copy when it
+ // is dispatched. Off with PS2_DECODE_CACHE=0; PS2_DECODE_CACHE_STAT=1 prints what it did every 300 frames.
+ constexpr std::uint32_t kCachedOrder = 23;  // 8 Mi words (32 MB), handed out in powers of two (a decoded texture is 2^(tw + th) words)
+@@ -1558,6 +1594,7 @@ struct DecStat {
+ 
+ struct Identities {
+     std::uint64_t block[16384] = {}, block_seq[16384] = {};  // a block's own number and when it was set
++    std::uint64_t first[16384] = {}, first_seq[16384] = {};  // the same for the first 64 bytes of a block
+     std::uint64_t page[512] = {}, page_seq[512] = {};        // a page's number and when it was set: newer than a block's own, it is the block's
+     std::uint64_t touched[512] = {};                         // the last write of any kind into the page
+     std::uint64_t block_write[512] = {};                     // the last write of a block's own number in the page
+@@ -1577,6 +1614,12 @@ inline std::uint64_t block_id(std::uint32_t b, bool &drawn) {
+     return g_id.block[b];
+ }
+ 
++constexpr std::uint64_t kFirstColumn = 0xF1257ull;
++inline std::uint64_t first_column_id(std::uint32_t b) {
++    const std::uint32_t p = b >> 5;
++    return g_id.page_seq[p] > g_id.first_seq[b] ? mix64(mix64(g_id.page[p], b), kFirstColumn) : g_id.first[b];
++}
++
+ // Every page the bytes lo .. hi - 1 lie in gets a new number.
+ void stamp_pages(const Range &r, bool drawn) {
+     if (r.hi <= r.lo) return;
+@@ -1598,6 +1641,26 @@ template <typename Fn> void for_cells(const std::uint32_t *f, std::uint32_t x0,
+         for (std::uint32_t cx = x0 / bw; cx <= x1 / bw; ++cx) fn(word_at(f, cx * bw, cy * bh) >> 6, cx * bw, cy * bh, cx * bw + bw - 1, cy * bh + bh - 1);
+ }
+ 
++// region() for what an upload writes and a palette load reads: down to the block (256 bytes) when the box lies in one page. RenderWare puts the
++// palette of a small texture into the last blocks of the texture's page, and the next texture right behind it. Counted in whole pages, the palette
++// reached into both, so every upload had to wait for the palette load in front of it: 460 upload commands and 240 palette commands for the graphics
++// chip in one picture of Vice City's gameplay, each with a barrier.
++Range block_region(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, int x0, int y0, int x1, int y1) {
++    const Range whole = region(bp, bw, psm, x0, y0, x1, y1);
++    std::uint32_t pw, ph;
++    page_size(psm, pw, ph);
++    if (x0 < 0 || y0 < 0 || x1 < x0 || y1 < y0 || static_cast<std::uint32_t>(x0) / pw != static_cast<std::uint32_t>(x1) / pw ||
++        static_cast<std::uint32_t>(y0) / ph != static_cast<std::uint32_t>(y1) / ph || whole.hi > kMemorySize)
++        return whole;
++    std::uint32_t f[5], lo = ~0u, hi = 0;
++    fmt_words(psm, bp, bw, f);
++    for_cells(f, static_cast<std::uint32_t>(x0), static_cast<std::uint32_t>(y0), static_cast<std::uint32_t>(x1), static_cast<std::uint32_t>(y1),
++              [&](std::uint32_t b, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) { lo = std::min(lo, b), hi = std::max(hi, b); });
++    Range r;
++    r.add(static_cast<std::uint64_t>(lo) * 256, static_cast<std::uint64_t>(hi) * 256 + 256);
++    return r;
++}
++
+ void everything_fresh() {
+     stamp_pages(Range{0, kMemorySize}, false);
+     for (auto &s : g_id.slot)
+@@ -1617,17 +1680,25 @@ bool id_upload(const std::uint32_t *rec, std::uint64_t content) {
+     const std::uint32_t full0 = rec[4] + (done + rrw - 1) / rrw, full_end = rec[4] + (done + pixels) / rrw;  // the rows written whole
+     const bool whole_words = psm != 0x01 && psm != 0x31 && psm != 0x1B && psm != 0x24 && psm != 0x2C;
+     std::uint64_t chunk = mix64(content, 0x0B10Cull);
+-    for (int k : {0, 1, 2, 3, 4, 5, 6, 7, 9}) chunk = mix64(chunk, rec[k]);
++    for (int k : {1, 2, 3, 4, 5, 6, 7, 9}) chunk = mix64(chunk, rec[k]);
+     chunk = mix64(chunk, rec[10] & 0x7FFFFFFFu);
+     std::uint32_t f[5];
+     fmt_words(psm, rec[0], rec[1], f);
++    const std::uint32_t column = (f[3] & 15u) == 7u ? 4u : 2u;  // rows of pixels in 64 bytes of a block: four with 8- and 4-bit formats
+     bool changed = false;
+     for_cells(f, x0, y0, x1, y1, [&](std::uint32_t b, std::uint32_t cx0, std::uint32_t cy0, std::uint32_t cx1, std::uint32_t cy1) {
+         const bool full = whole_words && cx0 >= x0 && cx1 <= x1 && cy0 >= full0 && cy1 < full_end;
+         bool drawn = false;
+         const std::uint64_t prev = block_id(b, drawn);
+-        const std::uint64_t next = (full ? mix64(chunk, b) : mix64(mix64(prev, chunk), b)) | 1;
++        const std::uint32_t place = (b - rec[0]) & 16383u;  // from the upload's base: which of its bytes the block holds depends on nothing else
++        const std::uint64_t next = (full ? mix64(chunk, place) : mix64(mix64(prev, chunk), place)) | 1;
+         if (!full || drawn || prev != next) changed = true;
++        if (full || y0 < cy0 + column) {  // it writes into the first column
++            const bool whole = full || (whole_words && cx0 >= x0 && cx1 <= x1 && cy0 >= full0 && cy0 + column <= full_end);
++            const std::uint64_t mine = whole ? mix64(chunk, place) : mix64(mix64(first_column_id(b), chunk), place);
++            g_id.first[b] = mix64(mine, kFirstColumn) | 1;
++            g_id.first_seq[b] = ++g_id.seq;
++        }
+         g_id.block[b] = next;
+         g_id.block_seq[b] = ++g_id.seq;
+         g_id.touched[b >> 5] = g_id.block_write[b >> 5] = g_id.seq;
+@@ -1651,7 +1722,7 @@ std::uint64_t bytes_id(const std::uint8_t *p, std::size_t n) {
+ void id_clut(const std::uint32_t *rec) {
+     const std::uint32_t cpsm = rec[3], csm = rec[4], csa = rec[5], entries = rec[6] ? 256u : 16u;
+     std::uint64_t h = 0xC1u;
+-    for (int k = 2; k < 10; ++k) h = mix64(h, rec[k]);
++    for (int k = 3; k < 10; ++k) h = mix64(h, rec[k]);
+     std::uint32_t f[5];
+     fmt_words(cpsm, rec[2], csm ? rec[7] : 1u, f);
+     const auto fold = [&](std::uint32_t b, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) {
+@@ -1660,7 +1731,7 @@ void id_clut(const std::uint32_t *rec) {
+     };
+     if (csm) for_cells(f, rec[8] * 16, rec[9], rec[8] * 16 + entries - 1, rec[9], fold);
+     else if (entries == 256) for_cells(f, 0, 0, 15, 15, fold);
+-    else for_cells(f, 0, 0, 7, 1, fold);
++    else for_cells(f, 0, 0, 7, 1, [&](std::uint32_t b, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) { h = mix64(h, first_column_id(b)); });
+     h |= 1;
+     std::array<std::uint64_t, 32> next = g_id.slot[rec[0] % kClutSlots];
+     if (csm)
+@@ -1714,7 +1785,7 @@ bool texture_id_of(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::u
+     TexMemo &m = it->second;
+     m.pages.clear();
+     m.seq = g_id.seq;
+-    std::uint64_t h = key;
++    std::uint64_t h = mix64(mix64(bw, psm), tw | (th << 8));
+     bool drawn = false;
+     for_cells(f, 0, 0, (1u << tw) - 1, (1u << th) - 1, [&](std::uint32_t b, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) {
+         h = mix64(h, block_id(b, drawn));
+@@ -1747,10 +1818,19 @@ std::vector<std::uint32_t> g_kept_free;
+ std::unordered_multimap<std::uint64_t, std::uint32_t> g_kept_index;
+ std::vector<std::uint32_t> g_space[kCachedOrder + 1];
+ std::uint64_t g_dec_batch = 0;
++// The kept textures from the least recently used on, as they were when the list was made (kept_room). A later use gives a texture a later
++// `used`, so the first one that still has the `used` noted here is the least recently used of all.
++struct Oldest {
++    std::uint64_t used;
++    std::uint32_t at;
++};
++std::vector<Oldest> g_oldest;
++std::size_t g_oldest_next = 0;
+ 
+ void key_of(const std::uint32_t *w, std::uint32_t *key) {
+-    static const int kWords[] = {12, 13, 14, 15, 16, 17, 20};
+-    for (int k = 0; k < 7; ++k) key[k] = w[kWords[k]];
++    static const int kWords[] = {13, 14, 15, 16, 17, 20};  // not 12, the base
++    for (int k = 0; k < 6; ++k) key[k] = w[kWords[k]];
++    key[6] = 0;
+     key[7] = w[0] & 32768u;  // AEM
+ }
+ 
+@@ -1808,6 +1888,8 @@ void dec_reset() {
+     g_kept.clear();
+     g_kept_free.clear();
+     g_kept_index.clear();
++    g_oldest.clear();
++    g_oldest_next = 0;
+     for (auto &list : g_space) list.clear();
+     g_space[kCachedOrder].push_back(0);
+     g_tex_memo.clear();
+@@ -1822,10 +1904,24 @@ bool kept_room(std::uint32_t order, std::uint32_t &offset) {
+     for (;;) {
+         if (space_take(order, offset)) return true;
+         if (g_bench.capturing) return false;
++        // A walk over all of them for each one that leaves was 3 % of the drawing thread in a game that streams its textures (1500 kept).
+         std::uint32_t victim = ~0u;
+-        for (std::uint32_t i = 0; i < g_kept.size(); ++i) {
+-            const Kept &e = g_kept[i];
+-            if (e.live && e.batch != g_dec_batch && (victim == ~0u || e.used < g_kept[victim].used)) victim = i;
++        for (bool made = false; victim == ~0u; made = true) {
++            for (std::size_t i = g_oldest_next; i < g_oldest.size(); ++i) {
++                const Kept &e = g_kept[g_oldest[i].at];
++                const bool same = e.live && e.used == g_oldest[i].used;
++                if (same && e.batch != g_dec_batch) {
++                    victim = g_oldest[i].at;
++                    break;
++                }
++                if (!same && i == g_oldest_next) ++g_oldest_next;
++            }
++            if (victim != ~0u || made) break;
++            g_oldest.clear();
++            g_oldest_next = 0;
++            for (std::uint32_t i = 0; i < g_kept.size(); ++i)
++                if (g_kept[i].live && g_kept[i].batch != g_dec_batch) g_oldest.push_back({g_kept[i].used, i});
++            std::sort(g_oldest.begin(), g_oldest.end(), [](const Oldest &a, const Oldest &b) { return a.used != b.used ? a.used < b.used : a.at < b.at; });
+         }
+         if (victim == ~0u) return false;
+         kept_drop(victim);
+@@ -3946,8 +4042,8 @@ void hw_plan_decodes(const Batch &b, const std::uint32_t *heads, std::uint32_t s
+             // PS2_HW_DECODE_KEEP=n: a texture whose blocks and palette have known numbers (texture_id, palette_id) goes into the decode
+             // cache the software path keeps across submits (g_kept), found again by content: Tekken Tag sends the same texture bytes every
+             // frame, and the per-submit decodes above started over every frame. n is the coverage factor for these (the decode is paid once).
+-            if (g_hw_dec_keep && words > covered[i] * g_hw_dec_keep) ++g_hw_keep_why[0];
+-            else if (g_hw_dec_keep) {
++            // One that is there already costs nothing, so it is used however few pixels it covers.
++            if (g_hw_dec_keep) {
+                 std::uint64_t ident;
+                 if (!texture_id(w, ident)) ++g_hw_keep_why[1], ++g_hw_keep_psm[w[14] & 63u];
+                 else {
+@@ -3966,6 +4062,8 @@ void hw_plan_decodes(const Batch &b, const std::uint32_t *heads, std::uint32_t s
+                         found->batch = g_dec_batch;
+                         offset = found->offset;
+                         ++g_hw_dec_kept_found;
++                    } else if (words > covered[i] * g_hw_dec_keep) {
++                        ++g_hw_keep_why[0];
+                     } else if (kept_room(tw + th, offset)) {
+                         std::uint32_t at;
+                         if (!g_kept_free.empty()) {
+@@ -5881,8 +5979,8 @@ std::uint64_t queue_upload(const std::uint8_t *bytes, std::size_t size, std::uin
+     }
+     std::memcpy(op.rec, rec, sizeof rec);
+     const std::uint32_t first = im.done / im.rrw, last = (im.done + pixels - 1) / im.rrw;
+-    op.range = region(im.dbp, im.dbw, im.dpsm, static_cast<int>(im.dsax), static_cast<int>(im.dsay + first), static_cast<int>(im.dsax + im.rrw - 1),
+-                      static_cast<int>(im.dsay + last));
++    op.range = block_region(im.dbp, im.dbw, im.dpsm, static_cast<int>(im.dsax), static_cast<int>(im.dsay + first), static_cast<int>(im.dsax + im.rrw - 1),
++                            static_cast<int>(im.dsay + last));
+     op.planes = psm_planes(im.dpsm);
+     clut_invalidate_range(op.range, op.planes);
+     op.x0 = im.dsax;
+@@ -5892,7 +5990,10 @@ std::uint64_t queue_upload(const std::uint8_t *bytes, std::size_t size, std::uin
+     op.image = im.id;
+     const Range pal_range_of_upload = op.range;
+     queue_pre(op);
+-    const bool upload_changed = track_ids() ? id_upload(op.rec, source ? mix64(g_cache_uid, 0xCAC4Eull) : n < kCacheMinBytes ? bytes_id(bytes, n) : fresh_id()) : true;  // after queue_pre, as hwcache below
++    // The same bytes get the same number from their first upload on, whether the upload cache has them or not: a texture that came for the first
++    // time was decoded once under a number of its own and again for the second picture. Not the largest ones: a film's pictures never come again.
++    const auto content = [&] { return source ? g_cache_id : n <= (256u << 10) ? bytes_id(bytes, n) : fresh_id(); };
++    const bool upload_changed = track_ids() ? id_upload(op.rec, content()) : true;  // after queue_pre, as hwcache below
+     // An upload that leaves every block it writes as it was (id_upload: each one written whole, not drawn into since, and holding the same
+     // bytes from the same upload record) changes nothing in graphics memory: Tekken 4 sends most of its textures again every frame, about
+     // a million pixels a frame through the upload pass. It is taken back out of the queue (queue_pre put it last). PS2_UPLOAD_SKIP=0 keeps them.
+@@ -9365,7 +9466,6 @@ void draw_tris(const State &st, const Vertex *tris, int tri_count, const std::ui
+     const SetupWrites writes = setup_writes(setup, flags);
+     const bool zwrite = writes.depth;
+     const int ofx = static_cast<int>(c.xyoffset & 0xFFFFu), ofy = static_cast<int>((c.xyoffset >> 32) & 0xFFFFu);
+-    const float samples = static_cast<float>(g_scale);
+     const Range &tex = cache.tex;
+ 
+     Batch &b = g_batch;
+@@ -9416,19 +9516,22 @@ void draw_tris(const State &st, const Vertex *tris, int tri_count, const std::ui
+     const int sroute_base = g_live ? cache.route : 0;
+ 
+     // The first record is built on the stack (emit_all below may flush or submit, which moves the open batch's records); once the batch
+-    // is open, room for the rest is reserved and each record is built where it stays. prim_setup::triangle writes every word but 0, 2, 3.
++    // is open, room for the rest is reserved and each record is built where it stays. prim_setup::triangle_whole writes every word but 0, 2, 3.
+     std::uint32_t first_rec[kPrimWords];
+-    // The batch's box is gathered in locals and merged after the loop: the record stores (uint32_t) may alias the int fields of `b`, so
+-    // updating b.minx.. per triangle made the compiler reload and store all four every time. Nothing in the loop reads them after the
+-    // first triangle's emit_all.
+-    int lminx = 1 << 30, lminy = 1 << 30, lmaxx = -1, lmaxy = -1;
++    std::uint32_t *rec = first_rec;
++    // The batch's box is gathered here, as {least x, least y, ~greatest x, ~greatest y}, and merged after the loop: the record stores (uint32_t)
++    // may alias the int fields of `b`, so updating b.minx.. per triangle made the compiler reload and store all four every time. Nothing in the
++    // loop reads them after the first triangle's emit_all.
++    using prim_setup::vec::I4;
++    I4 grown_box = {1 << 30, 1 << 30, 0, 0};
++    const prim_setup::Whole whole(ofx, ofy, setup[10], setup[11]);  // g_scale is 1 here
++    const auto keep = [&](std::uint32_t shapes) {  // the shapes written since the last call belong to the batch
++        b.prims.advance(shapes * kPrimWords);
++        b.shape_count += shapes;
++    };
+     for (int i = 0; i < tri_count; ++i) {
+-        std::uint32_t *rec = batch_ready ? b.prims.tail() : first_rec;
+-        int box[4];
+-        if (!prim_setup::triangle(rec, box, tri(i), ofx, ofy, samples, setup[10], setup[11], fst, iip)) continue;
+-        const int minx = std::max(box[0], 0), miny = std::max(box[1], 0);
+-        const int maxx = std::min(box[2], 2047), maxy = std::min(box[3], 2047);
+-        if (minx > maxx || miny > maxy) continue;
++        I4 box;
++        if (!prim_setup::triangle_whole(rec, box, tri(i), whole, fst, iip)) continue;
+ 
+         if (!batch_ready) {
+             batch_ready = true;
+@@ -9505,28 +9608,28 @@ void draw_tris(const State &st, const Vertex *tris, int tri_count, const std::ui
+             std::memcpy(rec, first_rec, sizeof first_rec);
+         }
+         rec[0] = setup_index;
+-        rec[2] = static_cast<std::uint32_t>(minx) | (static_cast<std::uint32_t>(miny) << 16);
+-        rec[3] = static_cast<std::uint32_t>(maxx) | (static_cast<std::uint32_t>(maxy) << 16);
+-        b.prims.advance(kPrimWords);
++        typedef std::uint16_t Corners __attribute__((vector_size(8)));
++        const Corners corners = __builtin_convertvector(box, Corners);  // words 2 and 3: first x | first y << 16, last x | last y << 16
++        std::memcpy(rec + 2, &corners, 8);
++        rec += kPrimWords;
+         ++emitted;
+-        const std::uint32_t shapes = ++b.shape_count;
+         if (!g_hw) {
+-            if (writes.depth) add_pages(b.zpages, b.zbp, b.fbw, b.zpsm, minx, miny, maxx, maxy);
++            keep(1);
++            const std::uint32_t shapes = b.shape_count;
++            if (writes.depth) add_pages(b.zpages, b.zbp, b.fbw, b.zpsm, box[0], box[1], box[2], box[3]);
+             if ((shapes & (tiles::kStreamStep - 1)) == 0) {
+                 if (g_stream) tiles::feed(g_stream, b.prims.data(), shapes);
+                 else if (b.route != 1 && tiles_to_helper() && tiles::backlog() < tiles::kMaxBacklog) g_stream = tiles::open(b.prims.data(), shapes);
+             }
+         }
+-        lminx = std::min(lminx, minx);
+-        lminy = std::min(lminy, miny);
+-        lmaxx = std::max(lmaxx, maxx);
+-        lmaxy = std::max(lmaxy, maxy);
++        grown_box = prim_setup::vec::imin4(grown_box, box ^ I4{0, 0, -1, -1});
+     }
+     if (emitted) {
+-        b.minx = std::min(b.minx, lminx);
+-        b.miny = std::min(b.miny, lminy);
+-        b.maxx = std::max(b.maxx, lmaxx);
+-        b.maxy = std::max(b.maxy, lmaxy);
++        if (g_hw) keep(emitted);
++        b.minx = std::min(b.minx, grown_box[0]);
++        b.miny = std::min(b.miny, grown_box[1]);
++        b.maxx = std::max(b.maxx, ~grown_box[2]);
++        b.maxy = std::max(b.maxy, ~grown_box[3]);
+         if (cache.mip[0]) (cache.mip_top ? g_mip_shapes : g_filter_shapes) += emitted;
+         if (g_live && b.route == 1) hw::live_shapes(cache.look, setup, b.prims.data() + first_word, emitted, first_was_fresh);
+     }
+@@ -9794,7 +9897,7 @@ void load_clut_now(std::uint64_t tex0, std::uint64_t texclut) {
+     const std::uint32_t start = csm ? (csa * 16u) & 511u : eight ? 0u : (csa & 15u) * 16u;
+     const std::uint32_t count = eight ? 256u : 16u;
+     const Range crange = csm ? region(cbp, cbw, cpsm, static_cast<int>(cou * 16), static_cast<int>(cov), static_cast<int>(cou * 16 + 255), static_cast<int>(cov))
+-                             : region(cbp, 1, cpsm, 0, 0, 15, 15);
++                             : block_region(cbp, 1, cpsm, 0, 0, eight ? 15 : 7, eight ? 15 : 1);  // the entries it reads (load_clut in gs.wgsl)
+     const std::uint8_t cplanes = psm_planes(cpsm);
+     const std::uint64_t band_key =
+         (static_cast<std::uint64_t>(cbp) |
+@@ -9821,6 +9924,7 @@ void load_clut_now(std::uint64_t tex0, std::uint64_t texclut) {
+             set_clut_key(static_cast<int>(bi), band_key ^ (static_cast<std::uint64_t>(k) << 56));
+             g_clut_state[bi].range = crange;
+         }
++        g_clut_memory.add(crange);
+         const std::uint64_t sh = clut_state_hash();
+         const auto it = g_clut_reuse.find(sh);
+         if (it != g_clut_reuse.end() && !batch_conflict(crange, true, cplanes)) {
+diff --git a/runtime/src/gs/gpu/setup.hpp b/runtime/src/gs/gpu/setup.hpp
+index c74db73..4643a9f 100644
+--- a/runtime/src/gs/gpu/setup.hpp
++++ b/runtime/src/gs/gpu/setup.hpp
+@@ -247,4 +247,98 @@ inline void corner_attrs3(std::uint32_t *rec, const Vertex *v, bool fst, bool ii
+     return true;
+ }
+ 
++// The corners of a picture at its own size (samples 1) in whole numbers of sixteenths of a pixel: what stays the same from triangle to triangle.
++struct Whole {
++    vec::I4 offset;     // {x, y, x, y}
++    vec::I4 low, high;  // the limits of {first x, first y, last x, last y}: the scissor and 0 .. 2047
++    Whole(int ofx, int ofy, std::uint32_t scissor_x, std::uint32_t scissor_y)
++        : offset{ofx, ofy, ofx, ofy}, low{static_cast<int>(scissor_x & 0xFFFFu), static_cast<int>(scissor_y & 0xFFFFu), INT32_MIN, INT32_MIN},
++          high{INT32_MAX, INT32_MAX, std::min(static_cast<int>(scissor_x >> 16), 2047), std::min(static_cast<int>(scissor_y >> 16), 2047)} {}
++};
++
++// triangle() with samples 1 for the drawing thread's long runs (draw_tris), where two of three triangles draw nothing: a strip's joints have no
++// area, others lie outside the scissor or between two pixels. The corners must be 16-bit numbers, as the GS makes them, so the box, the zero
++// test and the edge rule are whole-number arithmetic without rounding, and one branch throws all of those away before anything is written. The
++// same words as triangle():
++// - the box: ceil(v / 16) is (v + 15) >> 4;
++// - the area: a product of two differences (at most 34 bits) becomes a float with one rounding, as the product of the two floats did, and the
++//   factor 1/256 between sixteenths and pixels is exact, so 1 / area is 256 / (the area in sixteenths);
++// - the edge rule asks whether (gx, gy) * sign(area) is above (0, 0), gx first. gx * 2^20 + gy has the sign of the first one that is not zero,
++//   and it is zero only for an edge between two equal corners, which has no area. The three edges add up to zero.
++// False: nothing to draw, for want of an area or because the box is empty (triangle() leaves the empty box to the caller).
++[[gnu::always_inline]] inline bool triangle_whole(std::uint32_t *rec, vec::I4 &box, const Vertex *v, const Whole &w, bool fst, bool iip) {
++    PS2_SETUP_NO_FMA
++    using vec::F4;
++    using vec::I4;
++    typedef std::uint64_t L2 __attribute__((vector_size(16)));
++    static_assert(offsetof(Vertex, y) == offsetof(Vertex, x) + 4);
++    std::uint64_t c0, c1, c2;
++    std::memcpy(&c0, &v[0].x, 8);
++    std::memcpy(&c1, &v[1].x, 8);
++    std::memcpy(&c2, &v[2].x, 8);
++    const I4 a = (I4)L2{c0, c1} - w.offset, b = (I4)L2{c2, c2} - w.offset;  // {x0, y0, x1, y1}, {x2, y2, x2, y2}
++    const I4 lo2 = vec::imin4(a, b), hi2 = vec::imax4(a, b);
++    const I4 lo = vec::imin4(lo2, __builtin_shufflevector(lo2, lo2, 2, 3, 0, 1)), hi = vec::imax4(hi2, __builtin_shufflevector(hi2, hi2, 2, 3, 0, 1));
++    const I4 ends = ((__builtin_shufflevector(lo, hi, 0, 1, 4, 5) + 15) >> 4) + I4{0, 0, -1, -1};
++    box = vec::imin4(vec::imax4(ends, w.low), w.high);
++    const L2 empty = (L2)(I4)(box > __builtin_shufflevector(box, box, 2, 3, 2, 3));
++    // the two sides that start at corner 0
++    const auto low = [](std::uint64_t p) { return static_cast<std::int64_t>(static_cast<std::int32_t>(p)); };
++    const auto high = [](std::uint64_t p) { return static_cast<std::int64_t>(p) >> 32; };
++    const L2 d = (L2)(I4)(__builtin_shufflevector(a, b, 2, 3, 4, 5) - __builtin_shufflevector(a, a, 0, 1, 0, 1));
++    const std::uint64_t d1 = d[0], d2 = d[1];
++    const std::int64_t left = low(d1) * high(d2), right = low(d2) * high(d1), whole_area = left - right;
++    if (empty[0] | static_cast<std::uint64_t>(whole_area == 0)) return false;
++    const float left_f = static_cast<float>(left), right_f = static_cast<float>(right);
++    const float area = left_f - right_f;
++    if (area == 0.0f) [[unlikely]] return false;  // two large products that round to the same float
++    rec[1] = 0;
++#if defined(__aarch64__)
++    const F4 fa = (F4)vcvtq_n_f32_s32((int32x4_t)a, 4), fb = (F4)vcvtq_n_f32_s32((int32x4_t)b, 4);
++#else
++    const F4 fa = __builtin_convertvector(a, F4) * 0.0625f, fb = __builtin_convertvector(b, F4) * 0.0625f;
++#endif
++    std::memcpy(rec + 4, &fa, 16);
++    std::memcpy(rec + 8, &fb, 8);
++    rec[10] = bits_of(256.0f / area);
++    const std::int64_t k1 = (high(d2) << 20) - low(d2), k2 = low(d1) - (high(d1) << 20), k0 = -(k1 + k2);
++    const auto same_sign = [&](std::int64_t k) { return static_cast<std::uint32_t>(static_cast<std::uint64_t>(~(k ^ whole_area)) >> 63); };
++    rec[27] = same_sign(k0) | same_sign(k1) << 1 | same_sign(k2) << 2;
++    const Vertex *const colour = iip ? v : v + 2;
++    const std::ptrdiff_t step = iip ? 1 : 0;
++    std::uint32_t rgba[3];
++    std::memcpy(&rgba[0], &colour[0].r, 4);
++    std::memcpy(&rgba[1], &colour[step].r, 4);
++    std::memcpy(&rgba[2], &colour[2 * step].r, 4);
++    rec[11] = static_cast<std::uint32_t>(v[0].f) | static_cast<std::uint32_t>(v[1].f) << 8 | static_cast<std::uint32_t>(v[2].f) << 16;
++    rec[12] = rgba[0];
++    rec[13] = rgba[1];
++    rec[14] = rgba[2];
++    if (fst) {
++        for (int n = 0; n < 3; ++n) {
++            rec[15 + n * 3] = bits_of(static_cast<float>(v[n].u));
++            rec[16 + n * 3] = bits_of(static_cast<float>(v[n].v));
++            rec[17 + n * 3] = bits_of(1.0f);
++        }
++    } else {
++        // q, s, t lie one after the other in a Vertex and become s, t, q; the fourth word of each is overwritten by what follows
++        static_assert(offsetof(Vertex, s) == offsetof(Vertex, q) + 4 && offsetof(Vertex, t) == offsetof(Vertex, q) + 8 && offsetof(Vertex, u) == offsetof(Vertex, q) + 12);
++        I4 t0, t1, t2;
++        std::memcpy(&t0, &v[0].q, 16);
++        std::memcpy(&t1, &v[1].q, 16);
++        std::memcpy(&t2, &v[2].q, 16);
++        t0 = __builtin_shufflevector(t0, t0, 1, 2, 0, 3);
++        t1 = __builtin_shufflevector(t1, t1, 1, 2, 0, 3);
++        t2 = __builtin_shufflevector(t2, t2, 1, 2, 0, 3);
++        std::memcpy(rec + 15, &t0, 16);
++        std::memcpy(rec + 18, &t1, 16);
++        std::memcpy(rec + 21, &t2, 16);
++    }
++    const std::int64_t z0 = v[0].z, z1 = v[1].z, z2 = v[2].z;
++    rec[24] = static_cast<std::uint32_t>(z0);
++    rec[25] = bits_of(static_cast<float>(z1 - z0));
++    rec[26] = bits_of(static_cast<float>(z2 - z0));
++    return true;
++}
++
+ }  // namespace ps2::gs::gpu::prim_setup
+diff --git a/runtime/src/gs/gs.cpp b/runtime/src/gs/gs.cpp
+index 225c916..b5ba0d5 100644
+--- a/runtime/src/gs/gs.cpp
++++ b/runtime/src/gs/gs.cpp
+@@ -1490,6 +1490,54 @@ static bool packed_tri_regs(std::uint64_t regs, std::uint32_t nreg) {
+     return xyz;
+ }
+ 
++#ifdef PS2_GPU
++// The vertices of a triangle strip in a PACKED run of (ST, RGBAQ, XYZF2 or XYZ2), written behind the `queued` ones in `out`, and where each
++// triangle that draws starts. One straight piece of code per vertex: which vertices end a triangle and which of them draw (the ADC bit) only
++// moves the end of the list of starts. Eden, which translates the program for a PC, ends a piece at every branch, and a branch that follows
++// the data is guessed wrong often on any processor.
++struct StripRun {
++    std::uint32_t triangles, hidden;  // triangles that draw; vertices with the ADC bit
++};
++[[gnu::always_inline]] static inline StripRun strip_run(const std::uint8_t *data, std::uint32_t count, bool xyzf, std::uint8_t fog, std::uint32_t u, std::uint32_t v,
++                                                        Vertex *out, std::uint32_t queued, std::uint32_t *starts) {
++    typedef std::uint8_t B16 __attribute__((vector_size(16)));
++    typedef std::uint32_t U4 __attribute__((vector_size(16)));
++    static_assert(offsetof(Vertex, y) == offsetof(Vertex, x) + 4 && offsetof(Vertex, a) == offsetof(Vertex, r) + 3 && offsetof(Vertex, s) == offsetof(Vertex, q) + 4 &&
++                  offsetof(Vertex, t) == offsetof(Vertex, q) + 8 && offsetof(Vertex, u) == offsetof(Vertex, q) + 12);
++    const std::uint32_t z_shift = xyzf ? 4u : 0u, z_mask = xyzf ? 0xFFFFFFu : 0xFFFFFFFFu;
++    const std::uint32_t fog_mask = xyzf ? 0xFFu : 0u, fog_fixed = xyzf ? 0u : fog;
++    const U4 uuuu = {u, u, u, u};
++    std::uint32_t triangles = 0, hidden = 0;
++    for (std::uint32_t k = 0; k < count; ++k) {
++        const std::uint8_t *p = data + static_cast<std::size_t>(k) * 48u;
++        __builtin_prefetch(p + 384);
++        U4 st;
++        B16 colour;
++        std::uint64_t xy, zf;
++        std::memcpy(&st, p, 16);
++        std::memcpy(&colour, p + 16, 16);
++        std::memcpy(&xy, p + 32, 8);
++        std::memcpy(&zf, p + 40, 8);
++        Vertex &o = out[queued + k];
++        xy &= 0x0000FFFF0000FFFFull;
++        std::memcpy(&o.x, &xy, 8);
++        o.z = (static_cast<std::uint32_t>(zf) >> z_shift) & z_mask;
++        const U4 rgba = (U4)__builtin_shufflevector(colour, colour, 0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12);  // the low byte of each word
++        const std::uint32_t rgba0 = rgba[0];
++        std::memcpy(&o.r, &rgba0, 4);
++        const U4 qstu = __builtin_shufflevector(st, uuuu, 2, 0, 1, 4);
++        std::memcpy(&o.q, &qstu, 16);
++        o.v = v;
++        o.f = static_cast<std::uint8_t>((static_cast<std::uint32_t>(zf >> 36) & fog_mask) | fog_fixed);
++        const std::uint32_t adc = static_cast<std::uint32_t>(zf >> 47) & 1u;
++        hidden += adc;
++        starts[triangles] = queued + k - 2u;
++        triangles += static_cast<std::uint32_t>(queued + k >= 2u) & (adc ^ 1u);
++    }
++    return {triangles, hidden};
++}
++#endif
++
+ void write_packed_run(const std::uint8_t *data, std::uint32_t count, std::uint64_t regs, std::uint32_t nreg, std::uint32_t reg) {
+ #ifdef PS2_GPU
+     if (!gsseq() && !trace::any() && !cpu_raster() && gpu_on() && reg == 0u && nreg == 3u && count >= 9u &&
+@@ -1519,7 +1567,18 @@ void write_packed_run(const std::uint8_t *data, std::uint32_t count, std::uint64
+                 cnt = s.count >= 3 ? 2u : static_cast<std::uint32_t>(s.count);
+                 for (std::uint32_t c = 0; c < cnt; ++c) out[n++] = s.queue[c];
+             }
+-            for (std::uint32_t k = 0; k < nverts; ++k) {
++            std::uint32_t k = 0;
++            if (prim == 4u) {  // all but the last one, which also leaves its values in the registers
++                k = nverts - 1u;
++                const StripRun run = strip_run(data, k, is_xyzf2, fog_default, u_cur, v_cur, out, n, starts.data());
++                n += k;
++                cnt = 2u;
++                ntri_streamed = run.triangles;
++                g_primitives += run.triangles;
++                adcs = run.hidden;
++                draws = k - run.hidden;
++            }
++            for (; k < nverts; ++k) {
+                 const std::uint8_t *p = data + static_cast<std::size_t>(k) * 48u;
+                 // the three loads below were 40% of this function (sampler): the packet was just written by the vector unit thread on
+                 // another core. Ask for the lines eight vertices ahead (past the end only reads, never faults: prfm).
+diff --git a/tests/draw_setup.cpp b/tests/draw_setup.cpp
+index 4b67e86..4a7bc54 100644
+--- a/tests/draw_setup.cpp
++++ b/tests/draw_setup.cpp
+@@ -2,6 +2,7 @@
+ // (prim_setup::triangle_scalar): every word of the shape record, the box and "has no area" must be the same, bit for bit.
+ // Random corners over the whole 16-bit range, small triangles near pixel edges, shared x or y (the edge rule's ties), no area, the
+ // offset and scissor at their ends, every scale, flat and smooth shading, STQ and UV, and corners at or above 2^31 (the scalar fallback).
++// The whole-number version for scale 1 (prim_setup::triangle_whole) gets the same triangles; there an empty box is "draws nothing" too.
+ // No game needed: ninja ps2drawsetuptest && ./ps2drawsetuptest
+ #include "gs/gpu/setup.hpp"
+ 
+@@ -23,7 +24,7 @@ std::uint32_t rnd() {
+ std::uint32_t rnd(std::uint32_t n) { return rnd() % n; }
+ 
+ int g_failures = 0;
+-long g_cases = 0, g_drawn = 0;
++long g_cases = 0, g_drawn = 0, g_whole = 0, g_whole_drawn = 0;
+ 
+ void check(const Vertex *v, int ofx, int ofy, float samples, std::uint32_t scx, std::uint32_t scy, bool fst, bool iip, const char *what) {
+     std::uint32_t a[28] = {}, b[28] = {};
+@@ -42,6 +43,20 @@ void check(const Vertex *v, int ofx, int ofy, float samples, std::uint32_t scx,
+         for (int i = 0; i < 28; ++i)
+             if (a[i] != b[i]) std::printf("   word %d: %08x / %08x\n", i, a[i], b[i]);
+     }
++    if (samples != 1.0f || (v[0].x | v[0].y | v[1].x | v[1].y | v[2].x | v[2].y) >> 16) return;
++    std::uint32_t c[28] = {};
++    ps::vec::I4 bc = {7, 7, 7, 7};
++    const bool drawn = ra && ba[0] <= ba[2] && ba[1] <= ba[3];
++    const bool rc = ps::triangle_whole(c, bc, v, ps::Whole(ofx, ofy, scx, scy), fst, iip);
++    ++g_whole;
++    g_whole_drawn += drawn;
++    if (rc == drawn && (!drawn || (std::memcmp(a, c, sizeof a) == 0 && std::memcmp(ba, &bc, sizeof ba) == 0))) return;
++    if (g_failures++ < 10) {
++        std::printf("DIFF whole (%s): corners %u,%u %u,%u %u,%u offset %d,%d scissor %08x %08x fst %d iip %d: drawn %d/%d box %d %d %d %d / %d %d %d %d\n", what,
++                    v[0].x, v[0].y, v[1].x, v[1].y, v[2].x, v[2].y, ofx, ofy, scx, scy, fst, iip, drawn, rc, ba[0], ba[1], ba[2], ba[3], bc[0], bc[1], bc[2], bc[3]);
++        for (int i = 0; i < 28; ++i)
++            if (a[i] != c[i]) std::printf("   word %d: %08x / %08x\n", i, a[i], c[i]);
++    }
+ }
+ 
+ float rnd_float() {
+@@ -206,7 +221,7 @@ int main(int argc, char **argv) {
+     for (int n = 0; n < 4000000; ++n) random_case(n & 3);
+     grid_cases();
+     high_cases();
+-    std::printf("draw set-up: %ld triangles (%ld with area), %d differ\n", g_cases, g_drawn, g_failures);
++    std::printf("draw set-up: %ld triangles (%ld with area), whole numbers: %ld (%ld drawn), %d differ\n", g_cases, g_drawn, g_whole, g_whole_drawn, g_failures);
+     std::printf(g_failures ? "FAIL\n" : "PASS\n");
+     return g_failures ? 1 : 0;
+ }

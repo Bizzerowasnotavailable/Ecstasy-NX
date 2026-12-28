@@ -243,20 +243,21 @@ fn setup(paths: &Paths) -> Result<()> {
     Ok(())
 }
 
-/// Applies patches/*.patch in order; one that is already in the tree is left alone.
+/// Applies patches/*.patch in order. They build on each other, so the last one that can be taken back tells how many are in the tree already.
 fn apply_patches(paths: &Paths) -> Result<()> {
     let mut patches: Vec<PathBuf> = fs::read_dir(paths.root.join("patches"))?.filter_map(|e| Some(e.ok()?.path())).collect();
     patches.retain(|p| p.extension().is_some_and(|e| e == "patch"));
     patches.sort();
-    for patch in patches {
-        let test = |args: &[&str]| -> Result<bool> {
-            Ok(Command::new("git").arg("apply").args(args).arg(&patch).current_dir(&paths.vendor).output()?.status.success())
-        };
-        if test(&["--check", "--reverse"])? {
-            continue;
-        }
-        if !test(&["--whitespace=nowarn"])? {
-            bail!("{} does not apply to vendor/ps22switch", patch.display());
+    let git = |patch: &Path, args: &[&str]| -> Result<bool> {
+        Ok(Command::new("git").arg("apply").args(args).arg(patch).current_dir(&paths.vendor).output()?.status.success())
+    };
+    let mut done = patches.len();
+    while done > 0 && !git(&patches[done - 1], &["--check", "--reverse"])? {
+        done -= 1;
+    }
+    for patch in &patches[done..] {
+        if !git(patch, &["--whitespace=nowarn"])? {
+            bail!("{} does not apply to vendor/ps22switch (delete that folder to start from a fresh copy)", patch.display());
         }
         println!("   applied {}", patch.file_name().unwrap_or_default().to_string_lossy());
     }
@@ -301,12 +302,14 @@ fn translate(paths: &Paths, options: &Options, disc: &Path) -> Result<()> {
 
 pub fn eerecomp(paths: &Paths) -> Result<()> {
     fs::create_dir_all(&paths.generated)?;
-    let entries = paths.game.join("entries.txt");
-    if !entries.exists() {
-        fs::write(&entries, "")?;
+    let (entries, sites) = (paths.game.join("entries.txt"), paths.game.join("sites.txt"));
+    for file in [&entries, &sites] {
+        if !file.exists() {
+            fs::write(file, "")?;
+        }
     }
     let mut c = Command::new(paths.work.join("rt").join(exe("eerecomp")));
-    c.arg(paths.program()?).arg("--entries").arg(entries).arg("--out").arg(&paths.generated);
+    c.arg(paths.program()?).arg("--entries").arg(entries).arg("--host-pointers").arg("--hardware-sites").arg(sites).arg("--out").arg(&paths.generated);
     run(paths, "eerecomp", &mut c)?;
     let log = fs::read_to_string(paths.work.join("log/eerecomp.log"))?;
     for line in log.lines().filter(|l| l.starts_with("code ")) {

@@ -1,0 +1,2068 @@
+diff --git a/recomp/codegen.cpp b/recomp/codegen.cpp
+index cb8ee32..11a7900 100644
+--- a/recomp/codegen.cpp
++++ b/recomp/codegen.cpp
+@@ -1,4 +1,5 @@
+ #include "codegen.hpp"
++#include "host_pointers.hpp"
+ 
+ #include "ps2/os.hpp"
+ 
+@@ -170,14 +171,24 @@ private:
+     std::string go_to(std::uint32_t t) {
+         if (!direct_) return "goto " + label(t) + ";";
+         if (dry_) edges_.emplace_back(cur_, t);
+-        if (dry_ || start_of(t) == start_of(cur_)) return "goto " + label(t) + ";";
++        if (dry_ || start_of(t) == start_of(cur_)) return (in_slots_ ? "bud = c.budget; goto " : "goto ") + label(t) + ";";
+         if (!is_start(t)) throw std::runtime_error(std::format("direct calls: {:08X} is not the start of a function", t));
+-        return std::format("{}[[clang::musttail]] return {}(c, 0u, depth);", rebase(), fn_name(t));
++        return std::format("{}{}[[clang::musttail]] return {}(c, 0u, depth);", save(), rebase(), fn_name(t));
+     }
+ 
+     std::string to_entry_dispatch() const {
+-        return direct_ ? std::format("{{ {}[[clang::musttail]] return {}(c, entry, depth); }}", rebase(), unit_name(layout_.unit_of(base_))) : "goto dispatch_entry;";
+-    }
++        return direct_ ? std::format("{{ {}{}[[clang::musttail]] return {}(c, entry, depth); }}", save(), rebase(), unit_name(layout_.unit_of(base_))) : "goto dispatch_entry;";
++    }
++
++    // The cycle count in a local variable (with host pointers): c.budget is brought up to date in front of everything that can look at it or
++    // that leaves the function, and read back afterwards. in_slots_: inside the code of a chain of branches in delay slots (slot_flow), which
++    // works on c.budget itself.
++    bool local_budget() const { return pointers_ && !in_slots_; }
++    std::string budget() const { return local_budget() ? "bud" : "c.budget"; }
++    std::string save() const { return local_budget() ? "c.budget = bud; " : ""; }
++    std::string restore() const { return local_budget() ? " bud = c.budget;" : ""; }
++    // A checked access of memory.hpp by name: its slow way can look at the cycle count
++    std::string checked(const char *fn) const { return local_budget() ? std::format("{}_at(c, bud, ", fn) : std::format("{}(", fn); }
+     std::string table_name(std::uint32_t u) const { return std::format("{}entries_{:04X}", prefix_, u); }
+     std::string pc(std::uint32_t a) const { return relocatable_ ? std::format("(B + {})", hex(a)) : hex(a); }
+     std::string rebase() const { return relocatable_ ? "c.base = B; " : ""; }
+@@ -407,6 +418,7 @@ private:
+         out_.str({});
+         if (direct_) {
+             find_starts(end);
++            if (pointers_) analyse_registers(end);
+             for (const std::uint32_t s : starts_)
+                 if (!callees_.count(s)) head << "static void " << fn_name(s) << "(Cpu &c, std::uint32_t entry, std::uint32_t depth);\n";
+             head << "\nvoid " << unit_name(u) << "(Cpu &c, std::uint32_t entry, std::uint32_t depth) {\n";
+@@ -475,9 +487,291 @@ private:
+         std::string cases;
+         for (const auto &[a, id] : ids_[layout_.unit_of(base_)])
+             if (a > s && a < stop) cases += std::format("    case {}u: goto {};\n", id, label(a));
++        if (pointers_) {
++            out_ << "    std::int32_t bud = c.budget;\n";
++            std::string names;
++            const std::uint32_t used = pointers_used(s, stop);
++            for (std::uint32_t r = 1; r < 32; ++r)
++                if (used >> r & 1u) names += std::format("{}*p{}", names.empty() ? "" : ", ", r);
++            if (!names.empty()) out_ << "    std::uint8_t " << names << ";\n";
++        }
+         if (!cases.empty()) out_ << "    if (entry) [[unlikely]] switch (entry) {\n" << cases << "    default: bad_entry(c, " << pc(s) << "); return;\n    }\n";
+     }
+ 
++    // --- Host pointers (host_pointers.hpp) ---
++
++    using Regs = hostptr::Regs;
++
++    // An instruction that is not simply what the ELF holds: nothing is carried across it.
++    bool barrier(std::uint32_t a) const {
++        return options_.probes.count(a) || options_.toggles.count(a) || at_pnach(a) || p_.inline_guards.count(a) || p_.local_checks.count(a);
++    }
++
++    bool simple_slot(const Insn &ds) const { return ds.op != Invalid && !complex_slot(ds) && !barrier(ds.pc); }
++
++    // Does the access i need its base register checked first?
++    bool needs_check(const Insn &i, const Regs &st) const {
++        const auto m = hostptr::access(i);
++        return m && !options_.hardware_sites.count(i.pc) && !st.constant(m->base) && !st.pointer(m->base);
++    }
++
++    // The registers to check in front of the instruction at a, which needs one: with it, the ones that the straight line behind it needs and
++    // that hold the same value here already (or a value this far from it by additions of constants), so that one test does for all of them.
++    // All of that code runs once the first of it does, so no register is checked that would not have been.
++    std::uint32_t registers_to_check(std::uint32_t a, const Regs &st) const {
++        constexpr std::uint32_t kLook = 48;
++        Regs s = st;
++        std::uint32_t mask = 0;
++        std::array<std::uint8_t, 32> from{}, steps{};  // r holds the value that `from[r]` has here plus `steps[r]` additions
++        for (std::uint32_t r = 0; r < 32; ++r) from[r] = static_cast<std::uint8_t>(r);
++        const auto want = [&](std::uint32_t base) {
++            const std::uint8_t r = from[base];
++            if (r == hostptr::kNone || steps[base] > hostptr::kMaxLevel || st.constant(r)) {
++                s.level[base] = 0;  // it gets a test of its own there
++                return;
++            }
++            mask |= 1u << r;
++            for (std::uint32_t x = 1; x < 32; ++x)
++                if (from[x] == r && !s.constant(x)) s.level[x] = steps[x] <= hostptr::kMaxLevel ? steps[x] : hostptr::kNone;
++        };
++        for (std::uint32_t p = a; p < a + 4u * kLook; p += 4u) {
++            if (p != a && (!in_unit(p) || !p_.is_code(p) || labels_.count(p) || barrier(p))) break;
++            const Insn i = at(p);
++            if (flow(i.op) != Flow::None) {
++                if (!has_delay_slot(i.op) || !in_unit(p + 4u) || !p_.is_code(p + 4u) || hostptr::likely(i.op)) break;
++                const Insn ds = at(p + 4u);
++                if (simple_slot(ds) && needs_check(ds, s) && ds.rs() != hostptr::link_register(i)) want(ds.rs());
++                break;
++            }
++            if (i.op == Syscall) break;
++            if (needs_check(i, s)) want(i.rs());
++            if (const auto d = hostptr::derived(i)) {
++                if (d->to) {
++                    from[d->to] = s.constant(d->from) ? hostptr::kNone : from[d->from];
++                    steps[d->to] = static_cast<std::uint8_t>(std::min(steps[d->from] + (d->add ? 1 : 0), 100));
++                }
++            } else {
++                const std::uint32_t written = hostptr::writes(i);
++                for (std::uint32_t r = 1; r < 32; ++r)
++                    if (written >> r & 1u) from[r] = hostptr::kNone;
++            }
++            hostptr::apply(i, s);
++        }
++        return mask;
++    }
++
++    // What is known behind the instruction at a, handed to every place it goes to.
++    template <typename Into>
++    void flow_registers(std::uint32_t a, Regs st, Into &&into) const {
++        const Insn i = at(a);
++        const Flow fl = flow(i.op);
++        if (barrier(a)) {
++            for (const auto &[from, to] : edges_)
++                if (from == a) into(to, Regs());
++            into(a + 4u, Regs());
++            into(a + 8u, Regs());
++            return;
++        }
++        if (fl == Flow::None) {
++            if (i.op == Syscall) {
++                st = Regs();
++            } else {
++                if (needs_check(i, st)) mark_checked(registers_to_check(a, st), st);
++                hostptr::apply(i, st);
++            }
++            into(a + 4u, st);
++            return;
++        }
++        if (!has_delay_slot(i.op)) return;
++        const Insn ds = p_.is_code(a + 4u) ? at(a + 4u) : Insn{a + 4u, 0, Invalid};
++        if (!simple_slot(ds) || dynamic_jump(a)) {
++            for (auto it = std::lower_bound(edges_.begin(), edges_.end(), std::pair{a, 0u}); it != edges_.end() && it->first == a; ++it) into(it->second, Regs());
++            into(a + 8u, Regs());
++            return;
++        }
++        const Regs dropped = slot_registers(i, ds, st);
++        hostptr::apply(ds, st);
++        switch (fl) {
++        case Flow::Call: case Flow::CallRegister: into(a + 8u, Regs()); break;
++        case Flow::Branch: into(i.branch_target_of(), st), into(a + 8u, st); break;
++        case Flow::BranchLikely: into(i.branch_target_of(), st), into(a + 8u, dropped); break;
++        case Flow::Jump: into(i.branch_target_of(), st); break;
++        default: break;
++        }
++    }
++
++    static void mark_checked(std::uint32_t mask, Regs &st) {
++        for (std::uint32_t r = 1; r < 32; ++r)
++            if (mask >> r & 1u) st.level[r] = 0;
++    }
++
++    // Takes `st` from the front of the branch or jump i to the front of its (simple) delay slot. A slot that always runs has its register
++    // checked in front of the branch. Returns what is known when a branch-likely drops the slot.
++    Regs slot_registers(const Insn &i, const Insn &ds, Regs &st) const {
++        const std::uint32_t link = hostptr::link_register(i);
++        if (!hostptr::likely(i.op) && needs_check(ds, st) && ds.rs() != link) mark_checked(1u << ds.rs(), st);
++        const Regs dropped = st;
++        st.forget(link);
++        return dropped;
++    }
++
++    void analyse_registers(std::uint32_t end) {
++        regs_.assign(layout_.size() / 4u, std::nullopt);
++        std::sort(edges_.begin(), edges_.end());
++        bool changed = false;
++        const auto into = [&](std::uint32_t t, const Regs &r) {
++            if (!in_unit(t) || !p_.is_code(t)) return;
++            auto &slot = regs_[(t - base_) >> 2];
++            if (!slot) slot = r, changed = true;
++            else if (slot->meet(r)) changed = true;
++        };
++        for (const std::uint32_t s : starts_) into(s, Regs());
++        for (const auto &[a, id] : ids_[layout_.unit_of(base_)]) into(a, Regs());
++        do {
++            changed = false;
++            for (std::uint32_t a = base_; a < end; a += 4)
++                if (p_.is_code(a) && regs_[(a - base_) >> 2]) flow_registers(a, *regs_[(a - base_) >> 2], into);
++        } while (changed);
++    }
++
++    Regs registers_at(std::uint32_t a) const {
++        const auto &r = regs_[(a - base_) >> 2];
++        return r ? *r : Regs();
++    }
++
++    // The registers that have a pointer somewhere in [s, stop)
++    std::uint32_t pointers_used(std::uint32_t s, std::uint32_t stop) const {
++        std::uint32_t used = 0;
++        const auto add = [&](const Regs &st) {
++            for (std::uint32_t r = 1; r < 32; ++r)
++                if (st.pointer(r)) used |= 1u << r;
++        };
++        for (std::uint32_t a = s; a < stop; a += 4) {
++            if (!p_.is_code(a) || !regs_[(a - base_) >> 2]) continue;
++            Regs st = registers_at(a);
++            add(st);
++            const Insn i = at(a);
++            if (barrier(a)) continue;
++            if (flow(i.op) == Flow::None) {
++                if (i.op == Syscall) continue;
++                if (needs_check(i, st)) mark_checked(registers_to_check(a, st), st);
++                add(st);
++                hostptr::apply(i, st);
++                add(st);
++            } else if (has_delay_slot(i.op) && p_.is_code(a + 4u) && simple_slot(at(a + 4u))) {
++                (void)slot_registers(i, at(a + 4u), st);
++                add(st);
++                hostptr::apply(at(a + 4u), st);
++                add(st);
++            }
++        }
++        return used;
++    }
++
++    // The test itself, in front of the instruction at a. The common case is one shift and one branch for all the registers together; when it
++    // is not main memory, each is looked at on its own (the scratchpad), and what is neither leaves for the interpreter at a.
++    void write_check(std::uint32_t a, std::uint32_t mask, Regs &st) {
++        std::string any, each;
++        for (std::uint32_t r = 1; r < 32; ++r) {
++            if (!(mask >> r & 1u)) continue;
++            line(std::format("p{0} = PS2_RAM + c.r[{0}].w[0];", r));
++            any += std::format("{}c.r[{}].w[0]", any.empty() ? "" : " | ", r);
++            each += std::format("{0}host_other(p{1}, c.r[{1}].w[0])", each.empty() ? "" : " && ", r);
++        }
++        line(std::format("if (({}) >> 25) [[unlikely]] {{ if (!({})) {{ c.pc = {}; {}[[clang::musttail]] return off_ram(c, {}u, depth); }} }}", any, each, pc(a), save(),
++                         (pending_ << 2) | 1u));
++        mark_checked(mask, st);
++    }
++
++    // The host address of the access i as the generated code writes it, or nothing when it has to be a checked access.
++    std::string host_address(const Insn &i, const Regs &st) const {
++        const auto m = hostptr::access(i);
++        if (!m || options_.hardware_sites.count(i.pc)) return {};
++        if (st.constant(m->base)) {
++            std::uint32_t a = st.value[m->base] + static_cast<std::uint32_t>(m->offset);
++            if (m->size == 16) a &= ~15u;
++            if (a < 0x02000000u - 16u) return std::format("PS2_RAM + {}", hex(a));
++            if (a >> 14 == 0x70000000u >> 14 && (a & 0x3FFFu) <= 0x3FF0u) return std::format("PS2_SPR + {}", hex(a & 0x3FFFu));
++            return {};
++        }
++        if (!st.pointer(m->base)) return {};
++        return std::format("p{}{}", m->base, m->offset < 0 ? std::format(" - {}", -m->offset) : m->offset ? std::format(" + {}", m->offset) : "");
++    }
++
++    // The access i through the host address h
++    void direct_access(const Insn &i, const std::string &h) {
++        const std::uint32_t rt = i.rt();
++        const auto to = [&](const char *field, const std::string &value) {
++            if (rt) line(std::format("c.r[{}].{}[0] = {};", rt, field, value));
++        };
++        switch (i.op) {
++        case Lb: to("sd", std::format("static_cast<std::int8_t>(hld8({}))", h)); break;
++        case Lbu: to("d", std::format("hld8({})", h)); break;
++        case Lh: to("sd", std::format("static_cast<std::int16_t>(hld16({}))", h)); break;
++        case Lhu: to("d", std::format("hld16({})", h)); break;
++        case Lw: to("sd", std::format("static_cast<std::int32_t>(hld32({}))", h)); break;
++        case Lwu: to("d", std::format("hld32({})", h)); break;
++        case Ld: to("d", std::format("hld64({})", h)); break;
++        case Lq: if (rt) line(std::format("hld128({}, {});", h, reg(rt))); break;
++        case Lqc2: if (rt) line(std::format("hld128({}, {});", h, vf(rt))); break;
++        case Lwc1: line(std::format("{} = hld32({});", f(rt), h)); break;
++        case Lwl: if (rt) line(std::format("hlwl({}, {});", reg(rt), h)); break;
++        case Lwr: if (rt) line(std::format("hlwr({}, {});", reg(rt), h)); break;
++        case Ldl: if (rt) line(std::format("hldl({}, {});", reg(rt), h)); break;
++        case Ldr: if (rt) line(std::format("hldr({}, {});", reg(rt), h)); break;
++        case Sb: line(std::format("hst8({}, static_cast<std::uint8_t>({}));", h, w(rt))); break;
++        case Sh: line(std::format("hst16({}, static_cast<std::uint16_t>({}));", h, w(rt))); break;
++        case Sw: line(std::format("hst32({}, {});", h, w(rt))); break;
++        case Sd: line(std::format("hst64({}, {});", h, d(rt))); break;
++        case Sq: line(std::format("hst128({}, {});", h, reg(rt))); break;
++        case Sqc2: line(std::format("hst128({}, {});", h, vf(rt))); break;
++        case Swc1: line(std::format("hst32({}, {});", h, f(rt))); break;
++        case Swl: line(std::format("hswl({}, {});", reg(rt), h)); break;
++        case Swr: line(std::format("hswr({}, {});", reg(rt), h)); break;
++        case Sdl: line(std::format("hsdl({}, {});", reg(rt), h)); break;
++        case Sdr: line(std::format("hsdr({}, {});", reg(rt), h)); break;
++        default: throw std::runtime_error(std::string("not an access: ") + name(i.op));
++        }
++    }
++
++    // The two halves of an unaligned load or store next to each other (LDL and LDR, SDL and SDR, LWL and LWR, SWL and SWR of the same bytes):
++    // one access on a host that has unaligned ones. Returns true when it wrote both.
++    bool unaligned_pair(const Insn &i, const Regs &st) {
++        const auto halves = [](Op x, Op y) -> int {
++            if ((x == Ldl && y == Ldr) || (x == Ldr && y == Ldl)) return 1;
++            if ((x == Sdl && y == Sdr) || (x == Sdr && y == Sdl)) return 2;
++            if ((x == Lwl && y == Lwr) || (x == Lwr && y == Lwl)) return 3;
++            if ((x == Swl && y == Swr) || (x == Swr && y == Swl)) return 4;
++            return 0;
++        };
++        const std::uint32_t b = i.pc + 4u;
++        if (!in_unit(b) || !p_.is_code(b) || labels_.count(b) || barrier(b)) return false;
++        const Insn j = at(b);
++        const int kind = halves(i.op, j.op);
++        if (!kind || i.rs() != j.rs() || i.rt() != j.rt() || !i.rt() || i.rt() == i.rs()) return false;
++        const bool first_low = i.op == Ldr || i.op == Sdr || i.op == Lwr || i.op == Swr;
++        const Insn &low = first_low ? i : j, &high = first_low ? j : i;
++        if (high.simm() - low.simm() != (kind <= 2 ? 7 : 3)) return false;
++        const std::string h = host_address(low, st);
++        if (h.empty() || host_address(high, st).empty()) return false;
++        const std::uint32_t rt = i.rt();
++        switch (kind) {
++        case 1: line(std::format("c.r[{}].d[0] = hld64({});", rt, h)); break;
++        case 2: line(std::format("hst64({}, {});", h, d(rt))); break;
++        case 3: line(std::format("c.r[{}].sd[0] = static_cast<std::int32_t>(hld32({}));", rt, h)); break;
++        case 4: line(std::format("hst32({}, {});", h, w(rt))); break;
++        }
++        return true;
++    }
++
++    // Behind a copy of a checked register or an addition to it: the pointer goes along.
++    void carry_pointer(const Insn &i, const Regs &before) {
++        const auto d = hostptr::derived(i);
++        if (!d || !d->to || before.constant(d->from) || !before.pointer(d->from) || (d->to == d->from && !d->add)) return;
++        if (d->add && before.level[d->from] >= hostptr::kMaxLevel) return;
++        line(std::format("p{} = p{}{};", d->to, d->from, d->add < 0 ? std::format(" - {}", -d->add) : d->add ? std::format(" + {}", d->add) : ""));
++    }
++
+     void write_body(std::uint32_t end) {
+         block_start_ = UINT32_MAX;
+         pending_ = 0;
+@@ -504,7 +798,7 @@ private:
+             if (direct_ && !dry_ && is_start(a)) {
+                 flush();
+                 if (open) {
+-                    if (falls) line(std::format("{}[[clang::musttail]] return {}(c, 0u, depth);", rebase(), fn_name(a)));
++                    if (falls) line(std::format("{}{}[[clang::musttail]] return {}(c, 0u, depth);", save(), rebase(), fn_name(a)));
+                     out_ << "}\n";
+                 }
+                 open_function(a, end);
+@@ -547,7 +841,20 @@ private:
+                     pnach_skip_ = advance - 1;
+                 } else {
+                     flags_dead_ = vu0_flags_unseen(i);
+-                    simple(i);
++                    if (pointers_ && !dry_ && !barrier(a)) {
++                        Regs st = registers_at(a);
++                        if (needs_check(i, st)) write_check(a, registers_to_check(a, st), st);
++                        if (unaligned_pair(i, st)) {
++                            advance = 2;
++                            pnach_skip_ = 1;
++                        } else {
++                            now_ = &st;
++                            simple(i);
++                            now_ = nullptr;
++                        }
++                    } else {
++                        simple(i);
++                    }
+                     flags_dead_ = false;
+                 }
+                 if (i.op == Syscall || may_interrupt(i) || may_mmio_interrupt(i)) block_start_ = UINT32_MAX;
+@@ -556,12 +863,12 @@ private:
+             } else if (i.op == Eret) {
+                 flush();
+                 lui_val_.fill(std::nullopt);
+-                line("{ const std::uint32_t t = eret(c); c.pc = t; [[clang::musttail]] return dispatch(c, 0u, depth); }");
++                line("{ " + save() + "const std::uint32_t t = eret(c); c.pc = t; [[clang::musttail]] return dispatch(c, 0u, depth); }");
+                 falls = false;
+             } else if (fl == Flow::Stop) {
+                 flush();
+                 lui_val_.fill(std::nullopt);
+-                line(std::format("stop(c, {}, \"{}\"); return;", pc(a), name(i.op)));
++                line(std::format("{}stop(c, {}, \"{}\"); return;", save(), pc(a), name(i.op)));
+                 falls = false;
+             } else {
+                 const Insn ds = p_.is_code(a + 4) ? at(a + 4) : Insn{a + 4, 0, Invalid};
+@@ -693,18 +1000,18 @@ private:
+     }
+ 
+     void flush() {
+-        if (pending_) line(std::format("c.budget -= {};", pending_));
++        if (pending_) line(std::format("{} -= {};", budget(), pending_));
+         pending_ = 0;
+     }
+ 
+     void exit_to(std::uint32_t a) {
+         flush();
+         if (p_.is_code(a) && direct_ && callees_.count(a)) {
+-            line(std::format("{}[[clang::musttail]] return {}(c, 0u, depth);", rebase(), fn_name(a)));
++            line(std::format("{}{}[[clang::musttail]] return {}(c, 0u, depth);", save(), rebase(), fn_name(a)));
+         } else if (p_.is_code(a)) {
+-            line(std::format("{}[[clang::musttail]] return {}(c, {}u, depth);", rebase(), unit_name(layout_.unit_of(a)), id_of(a)));
++            line(std::format("{}{}[[clang::musttail]] return {}(c, {}u, depth);", save(), rebase(), unit_name(layout_.unit_of(a)), id_of(a)));
+         } else {
+-            line(std::format("c.pc = {}; [[clang::musttail]] return dispatch(c, 0u, depth);", pc(a)));
++            line(std::format("{}c.pc = {}; [[clang::musttail]] return dispatch(c, 0u, depth);", save(), pc(a)));
+         }
+     }
+ 
+@@ -715,7 +1022,7 @@ private:
+ 
+     std::string unserved(std::uint32_t t) {
+         if (!dry_) ++unserved_;
+-        return std::format("c.pc = {}; [[clang::musttail]] return dispatch(c, 0u, depth);", pc(t));
++        return std::format("{}c.pc = {}; [[clang::musttail]] return dispatch(c, 0u, depth);", save(), pc(t));
+     }
+ 
+     void leave_by_dispatch(std::uint32_t t) {
+@@ -783,12 +1090,149 @@ private:
+         return std::nullopt;
+     }
+ 
++    // The registers a load or a plain computation reads and writes, as masks; false for every other instruction.
++    static bool loads_or_computes(const Insn &x, std::uint32_t &reads, std::uint32_t &writes, bool &load) {
++        const std::uint32_t rs = 1u << x.rs(), rt = 1u << x.rt(), rd = 1u << x.rd();
++        load = false;
++        switch (x.op) {
++        case Lb: case Lbu: case Lh: case Lhu: case Lw: case Lwu: case Ld: reads = rs, writes = rt, load = true; break;
++        case Addiu: case Daddiu: case Slti: case Sltiu: case Andi: case Ori: case Xori: reads = rs, writes = rt; break;
++        case Lui: reads = 0, writes = rt; break;
++        case Addu: case Subu: case Daddu: case And: case Or: case Xor: case Nor: case Slt: case Sltu: reads = rs | rt, writes = rd; break;
++        case Sll: case Srl: case Sra: reads = rt, writes = rd; break;
++        default: return false;
++        }
++        reads &= ~1u, writes &= ~1u;
++        return true;
++    }
++
++    // A leaf function that only loads and computes: no store and no call, branches only forward inside itself, `jr ra` at every end. With the
++    // same registers and the same memory it does the same every time (sceSifCheckStatRpc, which games call until a request is answered).
++    struct PureLeaf {
++        std::uint32_t reads = 0;   // registers it reads before it has written them
++        std::uint32_t writes = 0;  // registers it writes on some way through
++        std::uint32_t sure = ~0u;  // and those it writes on every way
++        std::vector<std::pair<std::uint32_t, std::uint32_t>> loads;  // base register and offset; no base is written after its load
++    };
++    std::optional<PureLeaf> pure_leaf(std::uint32_t f) const {
++        constexpr std::uint32_t kLongest = 24u * 4u;
++        PureLeaf leaf;
++        std::map<std::uint32_t, std::uint32_t> arrive;  // a branch's target -> the registers written on every way there
++        std::uint32_t now = 0;                          // written on every way to this place
++        bool reached = true;                            // by the instruction in front
++        const auto plain = [&](const Insn &x) {
++            std::uint32_t reads, writes;
++            bool load;
++            if (!loads_or_computes(x, reads, writes, load)) return false;
++            leaf.reads |= reads & ~now;
++            if (load) leaf.loads.push_back({x.rs(), static_cast<std::uint32_t>(x.simm())});
++            for (const auto &l : leaf.loads)
++                if (writes >> l.first & 1u) return false;
++            leaf.writes |= writes, now |= writes;
++            return true;
++        };
++        for (std::uint32_t p = f; p < f + kLongest; p += 4u) {
++            if (const auto it = arrive.find(p); it != arrive.end()) {
++                now = reached ? now & it->second : it->second;
++                reached = true;
++                arrive.erase(it);
++            }
++            if (!reached || !image_.word(p) || !image_.word(p + 4u)) return std::nullopt;
++            const Insn x = at(p);
++            const bool two = x.op == Beq || x.op == Bne || x.op == Beql || x.op == Bnel;
++            switch (x.op) {
++            case Beq: case Bne: case Blez: case Bgtz: case Bltz: case Bgez: case Beql: case Bnel: case Blezl: case Bgtzl: case Bltzl: case Bgezl: {
++                const std::uint32_t to = x.branch_target();
++                if (to <= p + 4u || to >= f + kLongest || arrive.count(p + 4u)) return std::nullopt;
++                leaf.reads |= ((1u << x.rs()) | (two ? 1u << x.rt() : 0u)) & ~now & ~1u;
++                const std::uint32_t before = now;
++                if (!plain(at(p + 4u))) return std::nullopt;  // the delay slot
++                const auto [it, first] = arrive.emplace(to, now);
++                if (!first) it->second &= now;
++                if (hostptr::likely(x.op)) now = before;  // it runs only when the branch is taken
++                reached = !(x.op == Beq && x.rs() == x.rt());
++                p += 4u;
++                break;
++            }
++            case Jr:
++                if (x.rs() != 31 || (leaf.writes >> 31 & 1u) || arrive.count(p + 4u) || !plain(at(p + 4u))) return std::nullopt;
++                leaf.sure &= now;
++                if (arrive.empty()) return leaf.writes >> 31 & 1u ? std::nullopt : std::optional(leaf);
++                reached = false;
++                p += 4u;
++                break;
++            default:
++                if (!plain(x)) return std::nullopt;
++            }
++        }
++        return std::nullopt;
++    }
++
++    // A waiting loop like the ones below whose turn calls such a leaf. All of its loads must be in main memory (spin_ram_all checks that): their
++    // addresses are taken at the branch, where every base register still holds what it held at the load.
++    std::string pure_spin_with_leaf(const Insn &br, std::uint32_t t) {
++        const std::uint32_t a = br.pc;
++        std::uint32_t written = 0, now = 0;
++        std::vector<std::pair<std::uint32_t, std::uint32_t>> loads;
++        bool ok = true, called = false;
++        const auto read = [&](std::uint32_t mask) { if (mask & written & ~now) ok = false; };
++        const auto write = [&](std::uint32_t sure, std::uint32_t maybe) {
++            for (const auto &l : loads)
++                if (maybe >> l.first & 1u) ok = false;
++            now |= sure;
++        };
++        std::uint32_t maybe_written = 0;
++        const auto scan = [&](const Insn &x) {
++            std::uint32_t reads, writes;
++            bool load;
++            if (!loads_or_computes(x, reads, writes, load)) return void(ok = false);
++            read(reads);
++            if (load) loads.push_back({x.rs(), static_cast<std::uint32_t>(x.simm())});
++            write(writes, writes);
++        };
++        for (int pass = 0; pass < 2 && ok; ++pass) {  // first which registers a turn writes, then: each one it reads is written before that in the turn
++            now = 0, called = false;
++            loads.clear();
++            for (std::uint32_t p = t; p <= a + 4u && ok; p += 4u) {
++                const Insn x = at(p);
++                if (p == a) {
++                    const bool two = x.op == Beq || x.op == Bne || x.op == Beql || x.op == Bnel;
++                    read(((1u << x.rs()) | (two ? 1u << x.rt() : 0u)) & ~1u);
++                } else if (x.op == Jal) {
++                    const auto leaf = called ? std::nullopt : pure_leaf(x.jump_target());
++                    if (!leaf) return {};
++                    called = true;
++                    write(1u << 31, 1u << 31);
++                    scan(at(p + 4u));  // the delay slot runs first
++                    read(leaf->reads);
++                    loads.insert(loads.end(), leaf->loads.begin(), leaf->loads.end());
++                    // The leaf writes no base after its loads. One it writes in front of them, and a base of the loop itself, must not be lost.
++                    for (std::size_t i = 0; i + leaf->loads.size() < loads.size(); ++i)
++                        if (leaf->writes >> loads[i].first & 1u) ok = false;
++                    now |= leaf->sure & leaf->writes;
++                    maybe_written |= leaf->writes;
++                    p += 4u;
++                } else {
++                    scan(x);
++                }
++            }
++            if (pass == 0) written = now | maybe_written;
++        }
++        if (!ok || !called || loads.empty() || loads.size() > 8u) return {};
++        std::sort(loads.begin(), loads.end());
++        loads.erase(std::unique(loads.begin(), loads.end()), loads.end());
++        std::string list;
++        for (const auto &l : loads) list += std::format("{}{} + {}u", list.empty() ? "" : ", ", w(l.first), l.second);
++        return std::format("{}spin_ram_all(c, {}, {{{}}});{} ", save(), pc(a), list, restore());
++    }
++
+     // A short backward branch whose loop (target to delay slot) only loads and computes: no store, call, system call or coprocessor,
+     // and every register it reads is either one it never writes or one this turn wrote before (so no counter). Such a loop does the
+     // same every turn until memory changes; the taken branch then calls spin_ram (runtime/src/system.cpp), which skips whole turns up
+     // to the next event when the address is main memory. Returns that call, or nothing. The address is the loop's first load.
+-    // One exception to "no call": a call of a leaf that moves one word by an affine step (affine_leaf above). The loop then calls
+-    // spin_ram_affine, which also moves that word by as many steps as it skipped turns.
++    // Two exceptions to "no call": a call of a leaf that moves one word by an affine step (affine_leaf above). The loop then calls
++    // spin_ram_affine, which also moves that word by as many steps as it skipped turns. And a call of a leaf that changes no memory
++    // (pure_spin_with_leaf).
+     std::string pure_spin(const Insn &br, std::uint32_t t) {
+         const std::uint32_t a = br.pc;
+         if (t > a || a - t > 6u * 4u || !in_unit(t)) return {};
+@@ -843,6 +1287,8 @@ private:
+         case Beq: case Bne: case Blez: case Bgtz: case Bltz: case Bgez: case Beql: case Bnel: case Blezl: case Bgtzl: case Bltzl: case Bgezl: break;
+         default: return {};
+         }
++        for (std::uint32_t p = t; p < a; p += 4u)
++            if (at(p).op == Jal && !affine_leaf(at(p).jump_target())) return pure_spin_with_leaf(br, t);
+         // first pass: which registers the loop writes; second pass: every read of one of them comes after its write in the turn
+         for (int pass = 0; pass < 2 && ok; ++pass) {
+             now = 0;
+@@ -853,9 +1299,9 @@ private:
+         if (!ok || addr.empty() || (written >> base & 1u)) return {};
+         if (leaf) {
+             if (written >> leaf->base & 1u) return {};
+-            return std::format("spin_ram_affine(c, {}, {}, {} + {}u, {}u, {}u); ", pc(a), addr, w(leaf->base), leaf->offset, leaf->a, leaf->b);
++            return std::format("{}spin_ram_affine(c, {}, {}, {} + {}u, {}u, {}u);{} ", save(), pc(a), addr, w(leaf->base), leaf->offset, leaf->a, leaf->b, restore());
+         }
+-        return std::format("spin_ram(c, {}, {}); ", pc(a), addr);
++        return std::format("{}spin_ram(c, {}, {});{} ", save(), pc(a), addr, restore());
+     }
+ 
+     // The native CRT override for a jal/jump target, or nullptr: keyed on the hooks file first, then the ELF FUNC symbol
+@@ -884,13 +1330,15 @@ private:
+                                     "if (preempt_at(c, {0})) {{ c.pc = {0} | kUnwind; return; }} "
+                                     "if (*g_live_soft_epoch != e) [[unlikely]] {{ c.pc = {0}; [[clang::musttail]] return dispatch(c, 0u, depth); }} }} ",
+                                     pc(t));
++            else if (local_budget())
++                check = std::format("if (bud < 0) [[unlikely]] {{ c.budget = bud; if (preempt_at(c, {0})) {{ c.pc = {0} | kUnwind; return; }} bud = c.budget; }} ", pc(t));
+             else
+                 check = std::format("if (c.budget < 0 && preempt_at(c, {0})) {{ c.pc = {0} | kUnwind; return; }} ", pc(t));
+         }
+         if (const char *fn = crt_fn(t))
+             // A tail jump to a CRT routine: run it natively, then return through the guest $ra it was handed (the
+             // routine's own `jr ra` would have done the same), so the C++ caller sees its expected return address.
+-            return check + std::format("crt_{}(c, c.r[31].w[0]); return;", fn);
++            return check + std::format("{}crt_{}(c, c.r[31].w[0]); return;", save(), fn);
+         if (in_unit(t) && p_.is_code(t)) {
+             // A single straight-line block can repeat without checking its head again.
+             // Taking preempt() may run a frame, so that path still goes through the guard.
+@@ -900,12 +1348,12 @@ private:
+             return check + unserved(t);
+         }
+         if (p_.is_code(t) && direct_ && callees_.count(t))
+-            return check + std::format("{}[[clang::musttail]] return {}(c, 0u, depth);", rebase(), fn_name(t));
++            return check + std::format("{}{}[[clang::musttail]] return {}(c, 0u, depth);", save(), rebase(), fn_name(t));
+         if (p_.is_code(t))
+-            return check + std::format("{}[[clang::musttail]] return {}(c, {}u, depth);", rebase(), unit_name(layout_.unit_of(t)), id_of(t));
++            return check + std::format("{}{}[[clang::musttail]] return {}(c, {}u, depth);", save(), rebase(), unit_name(layout_.unit_of(t)), id_of(t));
+         // A transfer outside the image goes straight to dispatch. Adding a scheduling point
+         // here changes the timing of the MGS3 intro.
+-        return std::format("c.pc = {}; [[clang::musttail]] return dispatch(c, 0u, depth);", pc(t));
++        return std::format("{}c.pc = {}; [[clang::musttail]] return dispatch(c, 0u, depth);", save(), pc(t));
+     }
+ 
+     bool live_window() const { return options_.live_stamp && !relocatable_; }
+@@ -1151,10 +1599,16 @@ private:
+             return std::format("{{ const std::uint64_t e = *g_live_soft_epoch; {} if (c.pc != {}) [[unlikely]] return; "
+                                "if (*g_live_soft_epoch != e) [[unlikely]] {{ {} }} }}",
+                                invoke, pc(ret), epoch_exit(pc(ret), ret_may_back ? "true" : ""));
+-        return invoke + std::format(" if (c.pc != {}) [[unlikely]] return;", pc(ret));
++        return save() + invoke + std::format(" if (c.pc != {}) [[unlikely]] return;", pc(ret)) + restore();
+     }
+ 
+     std::string condition(const Insn &i) {
++        const std::string text = condition_text(i);
++        if (!local_budget() || text.find("(c)") == std::string::npos) return text;
++        return std::format("({{ c.budget = bud; const bool v = {}; bud = c.budget; v; }})", text);  // asks the runtime
++    }
++
++    std::string condition_text(const Insn &i) {
+         switch (i.op) {
+         case Beq: case Beql: return d(i.rs()) + " == " + d(i.rt());
+         case Bne: case Bnel: return d(i.rs()) + " != " + d(i.rt());
+@@ -1173,7 +1627,7 @@ private:
+     }
+ 
+     std::string delay(const Insn &ds) {
+-        if (ds.op == Invalid) return std::format("stop(c, {}, \"unsupported delay slot\"); return;", pc(ds.pc));
++        if (ds.op == Invalid) return std::format("{}stop(c, {}, \"unsupported delay slot\"); return;", save(), pc(ds.pc));
+         std::string text;
+         capture_ = &text;
+         plain(ds, true);
+@@ -1424,22 +1878,35 @@ private:
+ 
+     void control(const Insn &i, const Insn &ds) {
+         const std::uint32_t a = i.pc, ret = a + 8;
++        Regs st;
++        const bool direct_slot = pointers_ && !dry_ && !barrier(a) && simple_slot(ds) && !dynamic_jump(a);
++        if (direct_slot) {
++            st = registers_at(a);
++            const std::uint32_t link = hostptr::link_register(i);
++            if (!hostptr::likely(i.op) && needs_check(ds, st) && ds.rs() != link) write_check(a, 1u << ds.rs(), st);
++            st.forget(link);
++        }
+         const std::uint32_t cost = pending_ + 2;
+-        line(std::format("c.budget -= {};", cost));
++        line(std::format("{} -= {};", budget(), cost));
+         // Turns of a delay loop (countdown_register) that end before the budget runs out are done at once: the loop takes
+         // rX down by one and the budget by `cost` every turn and asks preempt() only once the budget is below zero, so
+         // running s turns here, as long as rX does not reach zero and the budget stays at zero or above, leaves rX and the
+         // budget as the turns would, and the loop goes on from there as before (the last turn, or the one that preempts).
+         if (const std::uint32_t x = countdown_register(i, ds))
+-            line(std::format("{{ const std::uint32_t n = c.r[{0}].w[0]; if (n > 1u && c.budget >= {1}) {{ const std::uint32_t q = static_cast<std::uint32_t>(c.budget) / {1}u, "
+-                             "s = n - 1u < q ? n - 1u : q; set32(c.r[{0}], n - s); c.budget -= static_cast<std::int32_t>(s * {1}u); }} }}",
+-                             x, cost));
++            line(std::format("{{ const std::uint32_t n = c.r[{0}].w[0]; if (n > 1u && {2} >= {1}) {{ const std::uint32_t q = static_cast<std::uint32_t>({2}) / {1}u, "
++                             "s = n - 1u < q ? n - 1u : q; set32(c.r[{0}], n - s); {2} -= static_cast<std::int32_t>(s * {1}u); }} }}",
++                             x, cost, budget()));
+         pending_ = 0;
+         if (complex_slot(ds) || (ds.op == Invalid && slot_outside(ds.pc))) {
++            if (pointers_) line("c.budget = bud;");
++            in_slots_ = pointers_;
+             slot_flow(a, Next{Next::Jump, a + 4, 0, {}}, 0);
++            in_slots_ = false;
+             return;
+         }
++        if (direct_slot) now_ = &st;
+         std::string slot = delay(ds);
++        now_ = nullptr;
+         const bool slot_irq = live_window() && may_interrupt(ds);
+         const bool slot_store = live_window() && may_mmio_interrupt(ds);
+         const bool slot_epoch = slot_irq || slot_store;
+@@ -1522,14 +1989,14 @@ private:
+             break;
+         case Flow::JumpRegister:
+             if (i.rs() == 31) {
+-                line(std::format("{{ const std::uint32_t t = {}; {} c.pc = t; return; }}", w(31), slot));
++                line(std::format("{{ const std::uint32_t t = {}; {} c.pc = t; {}return; }}", w(31), slot, save()));
+             } else {
+                 if (live_window()) {
+                     if (slot_epoch) slot = run_slot_guard(intact_guard(a, std::nullopt, epoch_exit("t", std::format("t <= {}", pc(a)))));
+                     slot += live_jr_check("t", a);
+                 }
+-                line(std::format("{{ const std::uint32_t t = {}; {} c.pc = t; if (t - {} < {}u) {{ entry = {}[(t - {}) >> 2]; if (entry) {} }} [[clang::musttail]] return dispatch(c, 0u, depth); }}",
+-                                 w(i.rs()), slot, pc(base_), layout_.size(), table_name(layout_.unit_of(base_)), pc(base_), to_entry_dispatch()));
++                line(std::format("{{ const std::uint32_t t = {}; {} c.pc = t; if (t - {} < {}u) {{ entry = {}[(t - {}) >> 2]; if (entry) {} }} {}[[clang::musttail]] return dispatch(c, 0u, depth); }}",
++                                 w(i.rs()), slot, pc(base_), layout_.size(), table_name(layout_.unit_of(base_)), pc(base_), to_entry_dispatch(), save()));
+             }
+             break;
+         case Flow::CallRegister: {
+@@ -1541,8 +2008,8 @@ private:
+                                  "if (c.pc != {}) [[unlikely]] return; if (*g_live_soft_epoch != e) [[unlikely]] {{ {} }} }}",
+                                  w(i.rs()), set, slot, pc(ret), ret_guard));
+             else
+-                line(std::format("{{ const std::uint32_t t = {}; {} {} c.pc = t; call(c, t, depth + 1u); if (c.pc != {}) [[unlikely]] return; }}",
+-                                 w(i.rs()), set, slot, pc(ret)));
++                line(std::format("{{ const std::uint32_t t = {}; {} {} c.pc = t; {}call(c, t, depth + 1u); if (c.pc != {}) [[unlikely]] return;{} }}",
++                                 w(i.rs()), set, slot, save(), pc(ret), restore()));
+             break;
+         }
+         default:
+@@ -1656,12 +2123,17 @@ private:
+     void simple(const Insn &i, bool in_slot = false) {
+         const std::uint32_t rs = i.rs(), rt = i.rt(), rd = i.rd(), sa = i.sa();
+         const std::uint32_t fsf = (i.word >> 21) & 3u, ftf = (i.word >> 23) & 3u;
+-        const bool sp_fast = fast_sp_ && rs == 29;
++        const bool sp_fast = fast_sp_ && !pointers_ && rs == 29;
+         const auto rodata_addr = [&](std::size_t size, void *out) -> bool {
+             if (!fold_rodata_ || relocatable_ || !lui_val_[rs]) return false;
+             const std::uint32_t addr = *lui_val_[rs] + static_cast<std::uint32_t>(i.simm());
+             return image_.readonly_bytes(addr, out, size);
+         };
++        if (now_) {
++            if (const std::string h = host_address(i, *now_); !h.empty()) return direct_access(i, h);
++        }
++        // Text that calls a function of the runtime which can look at the clock or move it
++        const auto timed = [&](const std::string &text) { line(save() + text + restore()); };
+         switch (i.op) {
+         case Sll: if (i.word) set_w(rd, std::format("{} << {}", w(rt), sa)); break;
+         case Srl: set_w(rd, std::format("{} >> {}", w(rt), sa)); break;
+@@ -1678,7 +2150,7 @@ private:
+                                  "if (*g_live_soft_epoch != e) [[unlikely]] {{ --c.budget; [[clang::musttail]] return dispatch(c, 0u, depth); }} }}",
+                                  pc(i.pc + 4), pc(i.pc)));
+             else
+-                line(std::format("c.pc = {}; syscall(c, {}); if (c.pc != {}) return;", pc(i.pc + 4), pc(i.pc), pc(i.pc + 4)));
++                timed(std::format("c.pc = {}; syscall(c, {}); if (c.pc != {}) return;", pc(i.pc + 4), pc(i.pc), pc(i.pc + 4)));
+             break;
+         case Break: line(std::format("breakpoint(c, {});", pc(i.pc))); break;
+         case Sync: case Cache: case Pref: break;
+@@ -1752,10 +2224,10 @@ private:
+             if (const auto e = field(i)) set_d(rt, std::format("{} + static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int16_t>({})))", d(rs), *e));
+             else set_d(rt, std::format("{} + static_cast<std::uint64_t>({}ll)", d(rs), i.simm()));
+             break;
+-        case Ldl: if (rt) line(std::format("ldl({}, {});", reg(rt), address(i))); break;
+-        case Ldr: if (rt) line(std::format("ldr({}, {});", reg(rt), address(i))); break;
+-        case Lwl: if (rt) line(std::format("lwl({}, {});", reg(rt), address(i))); break;
+-        case Lwr: if (rt) line(std::format("lwr({}, {});", reg(rt), address(i))); break;
++        case Ldl: if (rt) timed(std::format("ldl({}, {});", reg(rt), address(i))); break;
++        case Ldr: if (rt) timed(std::format("ldr({}, {});", reg(rt), address(i))); break;
++        case Lwl: if (rt) timed(std::format("lwl({}, {});", reg(rt), address(i))); break;
++        case Lwr: if (rt) timed(std::format("lwr({}, {});", reg(rt), address(i))); break;
+         case Sdl: case Sdr: case Swl: case Swr:
+         case Sb: case Sh: case Sw: case Sd: case Swc1: {
+             const std::string guard = (!in_slot && live_window())
+@@ -1764,79 +2236,79 @@ private:
+                 line(std::format("if ({}) [[unlikely]] {{ {} }}", store_epoch_expr(i), guard));
+             } else {
+                 switch (i.op) {
+-                case Sdl: line(std::format("sdl({}, {});", reg(rt), address(i))); break;
+-                case Sdr: line(std::format("sdr({}, {});", reg(rt), address(i))); break;
+-                case Swl: line(std::format("swl({}, {});", reg(rt), address(i))); break;
+-                case Swr: line(std::format("swr({}, {});", reg(rt), address(i))); break;
+-                case Sb: line(std::format("{}({}, static_cast<std::uint8_t>({}));", sp_fast ? "st8_sp" : "st8", address(i), w(rt))); break;
+-                case Sh: line(std::format("{}({}, static_cast<std::uint16_t>({}));", sp_fast ? "st16_sp" : "st16", address(i), w(rt))); break;
+-                case Sw: line(std::format("{}({}, {});", sp_fast ? "st32_sp" : "st32", address(i), w(rt))); break;
+-                case Sd: line(std::format("{}({}, {});", sp_fast ? "st64_sp" : "st64", address(i), d(rt))); break;
+-                case Swc1: line(std::format("{}({}, {});", sp_fast ? "st32_sp" : "st32", address(i), f(i.ft()))); break;
++                case Sdl: timed(std::format("sdl({}, {});", reg(rt), address(i))); break;
++                case Sdr: timed(std::format("sdr({}, {});", reg(rt), address(i))); break;
++                case Swl: timed(std::format("swl({}, {});", reg(rt), address(i))); break;
++                case Swr: timed(std::format("swr({}, {});", reg(rt), address(i))); break;
++                case Sb: line(std::format("{}{}, static_cast<std::uint8_t>({}));", checked(sp_fast ? "st8_sp" : "st8"), address(i), w(rt))); break;
++                case Sh: line(std::format("{}{}, static_cast<std::uint16_t>({}));", checked(sp_fast ? "st16_sp" : "st16"), address(i), w(rt))); break;
++                case Sw: line(std::format("{}{}, {});", checked(sp_fast ? "st32_sp" : "st32"), address(i), w(rt))); break;
++                case Sd: line(std::format("{}{}, {});", checked(sp_fast ? "st64_sp" : "st64"), address(i), d(rt))); break;
++                case Swc1: line(std::format("{}{}, {});", checked(sp_fast ? "st32_sp" : "st32"), address(i), f(i.ft()))); break;
+                 default: break;
+                 }
+             }
+             break;
+         }
+         case Lq:
+-            if (rt) line(std::format("{}({} & ~15u, {});", sp_fast ? "ld128_sp" : "ld128", address(i), reg(rt)));
+-            else line(std::format("{{ Reg128 scratch; {}({} & ~15u, scratch); }}", sp_fast ? "ld128_sp" : "ld128", address(i)));
++            if (rt) line(std::format("{}{} & ~15u, {});", checked(sp_fast ? "ld128_sp" : "ld128"), address(i), reg(rt)));
++            else line(std::format("{{ Reg128 scratch; {}{} & ~15u, scratch); }}", checked(sp_fast ? "ld128_sp" : "ld128"), address(i)));
+             break;
+-        case Sq: line(std::format("{}({} & ~15u, {});", sp_fast ? "st128_sp" : "st128", address(i), reg(rt))); break;
++        case Sq: line(std::format("{}{} & ~15u, {});", checked(sp_fast ? "st128_sp" : "st128"), address(i), reg(rt))); break;
+         case Lb: {
+             std::uint8_t v{};
+             if (rodata_addr(1, &v)) { if (rt) line(std::format("c.r[{}].sd[0] = {};", rt, static_cast<int>(static_cast<std::int8_t>(v)))); break; }
+-            const char *fn = sp_fast ? "ld8_sp" : "ld8";
+-            if (rt) line(std::format("c.r[{}].sd[0] = static_cast<std::int8_t>({}({}));", rt, fn, address(i))); else line(std::format("(void){}({});", fn, address(i)));
++            const std::string fn = checked(sp_fast ? "ld8_sp" : "ld8");
++            if (rt) line(std::format("c.r[{}].sd[0] = static_cast<std::int8_t>({}{}));", rt, fn, address(i))); else line(std::format("(void){}{});", fn, address(i)));
+             break;
+         }
+         case Lbu: {
+             std::uint8_t v{};
+             if (rodata_addr(1, &v)) { if (rt) line(std::format("c.r[{}].d[0] = {}u;", rt, v)); break; }
+-            const char *fn = sp_fast ? "ld8_sp" : "ld8";
+-            if (rt) line(std::format("c.r[{}].d[0] = {}({});", rt, fn, address(i))); else line(std::format("(void){}({});", fn, address(i)));
++            const std::string fn = checked(sp_fast ? "ld8_sp" : "ld8");
++            if (rt) line(std::format("c.r[{}].d[0] = {}{});", rt, fn, address(i))); else line(std::format("(void){}{});", fn, address(i)));
+             break;
+         }
+         case Lh: {
+             std::uint16_t v{};
+             if (rodata_addr(2, &v)) { if (rt) line(std::format("c.r[{}].sd[0] = {};", rt, static_cast<int>(static_cast<std::int16_t>(v)))); break; }
+-            const char *fn = sp_fast ? "ld16_sp" : "ld16";
+-            if (rt) line(std::format("c.r[{}].sd[0] = static_cast<std::int16_t>({}({}));", rt, fn, address(i))); else line(std::format("(void){}({});", fn, address(i)));
++            const std::string fn = checked(sp_fast ? "ld16_sp" : "ld16");
++            if (rt) line(std::format("c.r[{}].sd[0] = static_cast<std::int16_t>({}{}));", rt, fn, address(i))); else line(std::format("(void){}{});", fn, address(i)));
+             break;
+         }
+         case Lhu: {
+             std::uint16_t v{};
+             if (rodata_addr(2, &v)) { if (rt) line(std::format("c.r[{}].d[0] = {}u;", rt, v)); break; }
+-            const char *fn = sp_fast ? "ld16_sp" : "ld16";
+-            if (rt) line(std::format("c.r[{}].d[0] = {}({});", rt, fn, address(i))); else line(std::format("(void){}({});", fn, address(i)));
++            const std::string fn = checked(sp_fast ? "ld16_sp" : "ld16");
++            if (rt) line(std::format("c.r[{}].d[0] = {}{});", rt, fn, address(i))); else line(std::format("(void){}{});", fn, address(i)));
+             break;
+         }
+         case Lw: {
+             std::uint32_t v{};
+             if (rodata_addr(4, &v)) { if (rt) line(std::format("set32(c.r[{}], {});", rt, hex(v))); break; }
+-            const char *fn = sp_fast ? "ld32_sp" : "ld32";
+-            if (rt) line(std::format("set32(c.r[{}], {}({}));", rt, fn, address(i))); else line(std::format("(void){}({});", fn, address(i)));
++            const std::string fn = checked(sp_fast ? "ld32_sp" : "ld32");
++            if (rt) line(std::format("set32(c.r[{}], {}{}));", rt, fn, address(i))); else line(std::format("(void){}{});", fn, address(i)));
+             break;
+         }
+         case Lwu: {
+             std::uint32_t v{};
+             if (rodata_addr(4, &v)) { if (rt) line(std::format("c.r[{}].d[0] = {}ull;", rt, hex(v))); break; }
+-            const char *fn = sp_fast ? "ld32_sp" : "ld32";
+-            if (rt) line(std::format("c.r[{}].d[0] = {}({});", rt, fn, address(i))); else line(std::format("(void){}({});", fn, address(i)));
++            const std::string fn = checked(sp_fast ? "ld32_sp" : "ld32");
++            if (rt) line(std::format("c.r[{}].d[0] = {}{});", rt, fn, address(i))); else line(std::format("(void){}{});", fn, address(i)));
+             break;
+         }
+-        case Ld: if (rt) line(std::format("c.r[{}].d[0] = {}({});", rt, sp_fast ? "ld64_sp" : "ld64", address(i))); else line(std::format("(void){}({});", sp_fast ? "ld64_sp" : "ld64", address(i))); break;
++        case Ld: if (rt) line(std::format("c.r[{}].d[0] = {}{});", rt, checked(sp_fast ? "ld64_sp" : "ld64"), address(i))); else line(std::format("(void){}{});", checked(sp_fast ? "ld64_sp" : "ld64"), address(i))); break;
+         case Lwc1: {
+             std::uint32_t v{};
+             if (rodata_addr(4, &v)) { line(std::format("{} = {};", f(i.ft()), hex(v))); break; }
+-            line(std::format("{} = {}({});", f(i.ft()), sp_fast ? "ld32_sp" : "ld32", address(i)));
++            line(std::format("{} = {}{});", f(i.ft()), checked(sp_fast ? "ld32_sp" : "ld32"), address(i)));
+             break;
+         }
+         case Lqc2:
+-            if (i.ft()) line(std::format("ld128({} & ~15u, {});", address(i), vf(i.ft())));
+-            else line(std::format("{{ Reg128 scratch; ld128({} & ~15u, scratch); }}", address(i)));
++            if (i.ft()) line(std::format("{}{} & ~15u, {});", checked("ld128"), address(i), vf(i.ft())));
++            else line(std::format("{{ Reg128 scratch; {}{} & ~15u, scratch); }}", checked("ld128"), address(i)));
+             break;
+-        case Sqc2: line(std::format("st128({} & ~15u, {});", address(i), vf(i.ft()))); break;
++        case Sqc2: line(std::format("{}{} & ~15u, {});", checked("st128"), address(i), vf(i.ft()))); break;
+ 
+         case Plzcw: if (rd) line(std::format("mmi::plzcw({}, {});", reg(rd), reg(rs))); break;
+         case Pmfhl: if (rd) line(std::format("mmi::pmfhl(c, {}, {}u);", reg(rd), sa)); break;
+@@ -1929,8 +2401,12 @@ private:
+         case Pexcw: mmi2("pexcw", i); break;
+ 
+         case Mfc0:
++            if (pointers_ && rd == 12) {  // Status is only a word (kernel.cpp, mfc0); the loops around DI read it over and over
++                set_w(rt, "c.cop0[12]");
++                break;
++            }
+             if (rd == 25) flush();
+-            set_w(rt, rd == 25 ? std::format("mfperf(c, {}u)", i.word & 63u) : std::format("mfc0(c, {}u, {}u)", rd, i.word & 7u));
++            if (rt) timed(std::format("set32(c.r[{}], {});", rt, rd == 25 ? std::format("mfperf(c, {}u)", i.word & 63u) : std::format("mfc0(c, {}u, {}u)", rd, i.word & 7u)));
+             break;
+         case Mtc0:
+             if (rd == 25) flush();
+@@ -1941,10 +2417,10 @@ private:
+                                      "if (*g_live_soft_epoch != e) [[unlikely]] {{ {} }} }}",
+                                      w(rt), guard));
+                 } else {
+-                    line(std::format("mtc0(c, 12u, {});", w(rt)));
++                    timed(std::format("mtc0(c, 12u, {});", w(rt)));
+                 }
+             } else {
+-                line(rd == 25 ? std::format("mtperf(c, {}u, {});", i.word & 63u, w(rt)) : std::format("mtc0(c, {}u, {});", rd, w(rt)));
++                timed(rd == 25 ? std::format("mtperf(c, {}u, {});", i.word & 63u, w(rt)) : std::format("mtc0(c, {}u, {});", rd, w(rt)));
+             }
+             break;
+         case Ei:
+@@ -1955,13 +2431,16 @@ private:
+                                      "if (*g_live_soft_epoch != e) [[unlikely]] {{ {} }} }}",
+                                      guard));
+                 } else {
+-                    line("set_interrupts(c, true);");
++                    timed("set_interrupts(c, true);");
+                 }
+             } else {
+-                line("set_interrupts(c, true);");
++                timed("set_interrupts(c, true);");
+             }
+             break;
+-        case Di: line("set_interrupts(c, false);"); break;
++        case Di:
++            if (pointers_) line("c.cop0[12] &= ~0x10000u;");  // set_interrupts(c, false)
++            else line("set_interrupts(c, false);");
++            break;
+         case Tlbr: case Tlbwi: case Tlbwr: case Tlbp:
+             line(std::format("stop(c, {}, \"{}\");", pc(i.pc), name(i.op)));
+             break;
+@@ -1996,18 +2475,18 @@ private:
+         case CLe: line(std::format("fpu_compare(c, fp::key({}) <= fp::key({}));", f(i.fs()), f(i.ft()))); break;
+ 
+         case Qmfc2:
+-            if (i.word & 1u) line("vu0_wait(c);");
++            if (i.word & 1u) timed("vu0_wait(c);");
+             if (rt) line(std::format("{} = {};", reg(rt), vf(i.fs())));
+             break;
+         case Qmtc2:
+-            if (i.word & 1u) line("vu0_wait(c);");
++            if (i.word & 1u) timed("vu0_wait(c);");
+             if (i.fs()) line(std::format("{} = {};", vf(i.fs()), reg(rt)));
+             break;
+         case Cfc2:
+             if (i.fs() < 16) set_w(rt, vi(i.fs()));
+-            else set_w(rt, std::format("cfc2(c, {}u)", i.fs()));
++            else if (rt) timed(std::format("set32(c.r[{}], cfc2(c, {}u));", rt, i.fs()));
+             break;
+-        case Ctc2: line(std::format("ctc2(c, {}u, {});", i.fs(), w(rt))); break;
++        case Ctc2: timed(std::format("ctc2(c, {}u, {});", i.fs(), w(rt))); break;
+         case Vaddbc: vecbc("addbc", i, bcv(i)); break;
+         case Vsubbc: vecbc("subbc", i, bcv(i)); break;
+         case Vmaddbc: vecbc("maddbc", i, bcv(i)); break;
+@@ -2044,8 +2523,8 @@ private:
+         case Viaddi: line(std::format("vu::set_vi(c.vu0, {}u, {} + {});", i.it(), vi(i.is()), i.imm5())); break;
+         case Viand: line(std::format("vu::set_vi(c.vu0, {}u, {} & {});", i.id(), vi(i.is()), vi(i.it()))); break;
+         case Vior: line(std::format("vu::set_vi(c.vu0, {}u, {} | {});", i.id(), vi(i.is()), vi(i.it()))); break;
+-        case Vcallms: line(std::format("vcallms(c, {}u);", i.imm15() * 8u)); break;
+-        case Vcallmsr: line("vcallms(c, c.vu0.cmsar0 * 8u);"); break;
++        case Vcallms: timed(std::format("vcallms(c, {}u);", i.imm15() * 8u)); break;
++        case Vcallmsr: timed("vcallms(c, c.vu0.cmsar0 * 8u);"); break;
+         case Vaddabc: vaccbc("addabc", i, bcv(i)); break;
+         case Vsubabc: vaccbc("subabc", i, bcv(i)); break;
+         case Vmaddabc: vaccbc("maddabc", i, bcv(i)); break;
+@@ -2112,9 +2591,10 @@ private:
+         case Vrxor: line(std::format("c.vu0.r = (c.vu0.r ^ {}.w[{}]) & 0x7FFFFFu;", vf(i.fs()), fsf)); break;
+ 
+         default:
+-            line(std::format("stop(c, {}, \"{}\"); return;", pc(i.pc), name(i.op)));
++            line(std::format("{}stop(c, {}, \"{}\"); return;", save(), pc(i.pc), name(i.op)));
+             break;
+         }
++        if (now_) carry_pointer(i, *now_);
+         if (fold_rodata_) {
+             if (i.op == Lui) {
+                 if (rt) {
+@@ -2162,6 +2642,11 @@ private:
+     const bool fast_sp_ = [] { const char *e = std::getenv("PS2_RECOMP_FAST_SP"); return e && std::string_view(e) == "1"; }();
+     const bool fold_rodata_ = [] { const char *e = std::getenv("PS2_RECOMP_FOLD_RODATA"); return e && std::string_view(e) == "1"; }();
+     std::array<std::optional<std::uint32_t>, 32> lui_val_{};
++    // Host pointers: only for the plain layout of a program's own code (direct calls, no links that the game fills in while it runs).
++    const bool pointers_ = options_.host_pointers && direct_ && !relocatable_ && !links_;
++    std::vector<std::optional<Regs>> regs_;  // what is known in front of every instruction of the unit; none: nothing goes there
++    const Regs *now_{};                      // the same for the instruction simple() is writing in its place; null: checked accesses
++    bool in_slots_{};                        // slot_flow is writing (local_budget)
+     // Phase 2 M2.5 Tier 1 (fast host float with settle clamping) for the listed functions only: pc is in a listed
+     // function when the greatest listed start <= pc has not ended yet -- the end is its manifest end when known, else
+     // the next listed start, else the next entry after it, else the program end. Conservative when ends are unknown.
+diff --git a/recomp/codegen.hpp b/recomp/codegen.hpp
+index 00c0bb4..002e40f 100644
+--- a/recomp/codegen.hpp
++++ b/recomp/codegen.hpp
+@@ -40,6 +40,10 @@ struct CodegenOptions {
+     // exact model: guest function start addresses (from --fp-fast; function ends come from Program::function_ends when
+     // a functions.txt manifest named them, else the next listed start / next entry bounds the range -- conservative).
+     std::set<std::uint32_t> fp_fast;
++    // Check a register once and go on with the host address it stands for (host_pointers.hpp), and keep the cycle count in a local variable.
++    bool host_pointers = false;
++    // Instructions that were seen to reach a device or a mirror of main memory: they keep the checked access (--hardware-sites).
++    std::set<std::uint32_t> hardware_sites;
+     // Not 0: the translation becomes a loadable library of the runner (runtime/src/ee_live.cpp) and table.cpp exports its
+     // ps2_ee_live_stamp() and ps2_ee_live_init() instead of register_generated_code().
+     std::uint64_t live_stamp = 0;
+diff --git a/recomp/host_pointers.hpp b/recomp/host_pointers.hpp
+new file mode 100644
+index 0000000..af8c9b2
+--- /dev/null
++++ b/recomp/host_pointers.hpp
+@@ -0,0 +1,185 @@
++#pragma once
++
++// Host pointers: what the translation knows about the general registers in front of an instruction.
++//
++// A load or store of the game is an address check and an access. The check is the expensive part (two conditional branches, a dozen
++// instructions), and most of them ask the same thing again: a function reads ten members of the object that one register points to. So the
++// generated code keeps, for a register it has checked once, the host address that register stands for (`p4` for r4), and uses it until the
++// register changes. codegen.cpp writes the checks; this file holds the rules:
++//   - a register is checked where an address is first formed with it, and must then point into main memory (at its own address, not through
++//     a mirror) or into the scratchpad. If it does not, the code leaves for the interpreter at that instruction (off_ram, interp.cpp), so a
++//     register that points at a device is always handled correctly;
++//   - an instruction that is known to reach devices or mirrors (CodegenOptions::hardware_sites, collected by a run of the game) keeps the
++//     checked access of memory.hpp and says nothing about its register;
++//   - a copy of a checked register is checked, and so is the register after adding a constant, up to kMaxLevel times in a row;
++//   - whatever else writes a register makes it unknown. A call makes all of them unknown. An interrupt handler does not: the kernel puts
++//     every register back (kernel.cpp, run_guest);
++//   - where two ways through the code meet, only what holds on both of them is known.
++
++#include "r5900.hpp"
++
++#include <array>
++#include <cstdint>
++#include <optional>
++
++namespace recomp::hostptr {
++
++inline constexpr std::uint8_t kNone = 0xFF;
++// An addition moves the pointer by at most 32 KiB, and so does the offset of an access: 8 + 1 of them stay inside the room that memory.cpp
++// leaves around main memory and the scratchpad (PS2_ZONE, 320 KiB).
++inline constexpr std::uint8_t kMaxLevel = 8;
++
++struct Regs {
++    std::array<std::uint8_t, 32> level;  // additions since the check, or kNone: the pointer of this register does not hold its address
++    std::uint32_t known = 1u;            // registers with a value the translation knows (r0: zero)
++    std::array<std::uint32_t, 32> value{};
++
++    Regs() { level.fill(kNone); }
++
++    bool pointer(std::uint32_t r) const { return level[r] != kNone; }
++    bool constant(std::uint32_t r) const { return known >> r & 1u; }
++
++    void forget(std::uint32_t r) {
++        if (!r) return;
++        level[r] = kNone;
++        known &= ~(1u << r);
++    }
++    void set(std::uint32_t r, std::uint32_t v) {
++        if (!r) return;
++        level[r] = kNone;
++        known |= 1u << r;
++        value[r] = v;
++    }
++    void copy(std::uint32_t to, std::uint32_t from) {
++        if (!to || to == from) return;
++        level[to] = level[from];
++        value[to] = value[from];
++        known = constant(from) ? known | 1u << to : known & ~(1u << to);
++    }
++    // Another way to the same place: true when less is known now.
++    bool meet(const Regs &o) {
++        bool changed = false;
++        for (std::uint32_t r = 1; r < 32; ++r) {
++            if (o.level[r] > level[r]) level[r] = o.level[r], changed = true;
++            if (constant(r) && (!o.constant(r) || o.value[r] != value[r])) known &= ~(1u << r), changed = true;
++        }
++        return changed;
++    }
++};
++
++struct Access {
++    std::uint32_t base;
++    std::int32_t offset;
++    std::uint32_t size;
++};
++
++inline std::optional<Access> access(const Insn &i) {
++    std::uint32_t size = 0;
++    switch (i.op) {
++    case Op::Lb: case Op::Lbu: case Op::Sb: size = 1; break;
++    case Op::Lh: case Op::Lhu: case Op::Sh: size = 2; break;
++    case Op::Lw: case Op::Lwu: case Op::Sw: case Op::Lwc1: case Op::Swc1: size = 4; break;
++    case Op::Lwl: case Op::Lwr: case Op::Swl: case Op::Swr: size = 4; break;
++    case Op::Ld: case Op::Sd: case Op::Ldl: case Op::Ldr: case Op::Sdl: case Op::Sdr: size = 8; break;
++    case Op::Lq: case Op::Sq: case Op::Lqc2: case Op::Sqc2: size = 16; break;
++    default: return std::nullopt;
++    }
++    return Access{i.rs(), i.simm(), size};
++}
++
++// A branch whose delay slot runs only when it is taken
++inline bool likely(Op op) {
++    switch (op) {
++    case Op::Beql: case Op::Bnel: case Op::Blezl: case Op::Bgtzl: case Op::Bltzl: case Op::Bgezl: case Op::Bltzall: case Op::Bgezall:
++    case Op::Bc0fl: case Op::Bc0tl: case Op::Bc1fl: case Op::Bc1tl: case Op::Bc2fl: case Op::Bc2tl:
++        return true;
++    default:
++        return false;
++    }
++}
++
++// The register a branch or jump puts its return address in (0: none)
++inline std::uint32_t link_register(const Insn &i) {
++    switch (i.op) {
++    case Op::Jal: case Op::Bltzal: case Op::Bgezal: case Op::Bltzall: case Op::Bgezall: return 31u;
++    case Op::Jalr: return i.rd();
++    default: return 0u;
++    }
++}
++
++// The general registers a plain instruction writes, as a mask. What this list does not name counts as writing both its fields.
++inline std::uint32_t writes(const Insn &i) {
++    const std::uint32_t rt = 1u << i.rt(), rd = 1u << i.rd();
++    switch (i.op) {
++    case Op::Sb: case Op::Sh: case Op::Sw: case Op::Sd: case Op::Sq: case Op::Swl: case Op::Swr: case Op::Sdl: case Op::Sdr: case Op::Swc1:
++    case Op::Sqc2: case Op::Lwc1: case Op::Lqc2:
++    case Op::Sync: case Op::Cache: case Op::Pref: case Op::Break:
++    case Op::Mthi: case Op::Mtlo: case Op::Mthi1: case Op::Mtlo1: case Op::Mtsa: case Op::Mtsab: case Op::Mtsah:
++    case Op::Div: case Op::Divu: case Op::Div1: case Op::Divu1: case Op::Pdivw: case Op::Pdivuw: case Op::Pdivbw:
++    case Op::Pmthi: case Op::Pmtlo: case Op::Pmthl:
++    case Op::Tge: case Op::Tgeu: case Op::Tlt: case Op::Tltu: case Op::Teq: case Op::Tne:
++    case Op::Tgei: case Op::Tgeiu: case Op::Tlti: case Op::Tltiu: case Op::Teqi: case Op::Tnei:
++    case Op::Mtc0: case Op::Ei: case Op::Di: case Op::Mtc1: case Op::Ctc1: case Op::Qmtc2: case Op::Ctc2:
++    case Op::AddS: case Op::SubS: case Op::MulS: case Op::DivS: case Op::SqrtS: case Op::AbsS: case Op::MovS: case Op::NegS: case Op::RsqrtS:
++    case Op::AddaS: case Op::SubaS: case Op::MulaS: case Op::MaddS: case Op::MsubS: case Op::MaddaS: case Op::MsubaS: case Op::CvtWS:
++    case Op::MaxS: case Op::MinS: case Op::CF: case Op::CEq: case Op::CLt: case Op::CLe: case Op::CvtSW:
++        return 0u;
++    case Op::Addi: case Op::Addiu: case Op::Daddi: case Op::Daddiu: case Op::Slti: case Op::Sltiu: case Op::Andi: case Op::Ori: case Op::Xori:
++    case Op::Lui: case Op::Lb: case Op::Lbu: case Op::Lh: case Op::Lhu: case Op::Lw: case Op::Lwu: case Op::Ld: case Op::Lq: case Op::Lwl:
++    case Op::Lwr: case Op::Ldl: case Op::Ldr: case Op::Mfc0: case Op::Mfc1: case Op::Cfc1: case Op::Cfc2: case Op::Qmfc2:
++        return rt;
++    case Op::Sll: case Op::Srl: case Op::Sra: case Op::Sllv: case Op::Srlv: case Op::Srav: case Op::Movz: case Op::Movn: case Op::Mfhi:
++    case Op::Mflo: case Op::Mfhi1: case Op::Mflo1: case Op::Dsllv: case Op::Dsrlv: case Op::Dsrav: case Op::Mult: case Op::Multu:
++    case Op::Mult1: case Op::Multu1: case Op::Madd: case Op::Maddu: case Op::Madd1: case Op::Maddu1: case Op::Add: case Op::Addu:
++    case Op::Sub: case Op::Subu: case Op::And: case Op::Or: case Op::Xor: case Op::Nor: case Op::Mfsa: case Op::Slt: case Op::Sltu:
++    case Op::Dadd: case Op::Daddu: case Op::Dsub: case Op::Dsubu: case Op::Dsll: case Op::Dsrl: case Op::Dsra: case Op::Dsll32:
++    case Op::Dsrl32: case Op::Dsra32: case Op::Plzcw: case Op::Pmfhl: case Op::Pmfhi: case Op::Pmflo:
++        return rd;
++    default:
++        // the vector unit's own instructions (Vaddbc and everything after it) have other registers in these fields
++        if (i.op >= Op::Vaddbc && i.op < Op::Count) return 0u;
++        return rt | rd;
++    }
++}
++
++// What a plain instruction makes of a register's address: `to` holds the address in `from` plus `add`.
++struct Derived {
++    std::uint32_t to, from;
++    std::int32_t add;
++};
++inline std::optional<Derived> derived(const Insn &i) {
++    switch (i.op) {
++    case Op::Addi: case Op::Addiu: case Op::Daddi: case Op::Daddiu: return Derived{i.rt(), i.rs(), i.simm()};
++    case Op::Ori:
++        if (i.uimm()) return std::nullopt;
++        return Derived{i.rt(), i.rs(), 0};
++    case Op::Add: case Op::Addu: case Op::Dadd: case Op::Daddu: case Op::Or:
++        if (!i.rt()) return Derived{i.rd(), i.rs(), 0};
++        if (!i.rs()) return Derived{i.rd(), i.rt(), 0};
++        return std::nullopt;
++    default: return std::nullopt;
++    }
++}
++
++// The registers behind the plain instruction `i`, from what is known in front of it
++inline void apply(const Insn &i, Regs &s) {
++    if (const auto d = derived(i)) {
++        if (!d->to) return;
++        if (s.constant(d->from)) {
++            s.set(d->to, s.value[d->from] + static_cast<std::uint32_t>(d->add));
++        } else {
++            const std::uint8_t level = s.level[d->from];
++            const bool holds = level != kNone && (d->add == 0 || level < kMaxLevel);
++            s.forget(d->to);
++            if (holds) s.level[d->to] = static_cast<std::uint8_t>(level + (d->add ? 1 : 0));
++        }
++        return;
++    }
++    if (i.op == Op::Lui) return s.set(i.rt(), i.uimm() << 16);
++    if (i.op == Op::Ori && s.constant(i.rs())) return s.set(i.rt(), s.value[i.rs()] | i.uimm());
++    const std::uint32_t mask = writes(i);
++    for (std::uint32_t r = 1; r < 32; ++r)
++        if (mask >> r & 1u) s.forget(r);
++}
++
++}  // namespace recomp::hostptr
+diff --git a/recomp/main.cpp b/recomp/main.cpp
+index 6ea1568..f922636 100644
+--- a/recomp/main.cpp
++++ b/recomp/main.cpp
+@@ -173,7 +173,7 @@ std::map<std::uint32_t, Toggle> read_toggles(const std::string &path) {
+ }
+ 
+ int usage() {
+-    std::fprintf(stderr, "usage: eerecomp <elf> [--entries file] [--functions file] [--crt-hooks file] [--fp-fast file] [--modules dir] [--overlays dir] [--programs dir] [--pnach file] [--probes file] [--toggles file] [--out dir] [--stats]\n");
++    std::fprintf(stderr, "usage: eerecomp <elf> [--entries file] [--functions file] [--crt-hooks file] [--fp-fast file] [--host-pointers] [--hardware-sites file] [--modules dir] [--overlays dir] [--programs dir] [--pnach file] [--probes file] [--toggles file] [--out dir] [--stats]\n");
+     std::fprintf(stderr, "       eerecomp --live-image <captured.bin> --base <hex> --stamp <hex> --out <dir> [--entry <hex>]... [--expect-name <base_crc>] [--dense-checks]\n");
+     return 2;
+ }
+@@ -251,15 +251,17 @@ int main(int argc, char **argv) {
+             return 1;
+         }
+     }
+-    std::string elf_path = argv[1], entries_path, functions_path, crt_hooks_path, fp_fast_path, out, probes_path, toggles_path, pnach_path, modules_dir,
++    std::string elf_path = argv[1], entries_path, functions_path, crt_hooks_path, fp_fast_path, sites_path, out, probes_path, toggles_path, pnach_path, modules_dir,
+                  overlays_dir, programs_dir;
+-    bool stats = false;
++    bool stats = false, host_pointers = false;
+     for (int i = 2; i < argc; ++i) {
+         const std::string arg = argv[i];
+         if (arg == "--entries" && i + 1 < argc) entries_path = argv[++i];
+         else if (arg == "--functions" && i + 1 < argc) functions_path = argv[++i];
+         else if (arg == "--crt-hooks" && i + 1 < argc) crt_hooks_path = argv[++i];
+         else if (arg == "--fp-fast" && i + 1 < argc) fp_fast_path = argv[++i];
++        else if (arg == "--host-pointers") host_pointers = true;
++        else if (arg == "--hardware-sites" && i + 1 < argc) sites_path = argv[++i];
+         else if (arg == "--stats") stats = true;
+         else if (arg == "--out" && i + 1 < argc) out = argv[++i];
+         else if (arg == "--probes" && i + 1 < argc) probes_path = argv[++i];
+@@ -440,6 +442,9 @@ int main(int argc, char **argv) {
+             if (!crt_hooks_path.empty()) options.crt_hooks = read_crt_hooks(crt_hooks_path);
+             if (!fp_fast_path.empty())
+                 for (std::uint32_t a : read_entries(fp_fast_path).main) options.fp_fast.insert(a);
++            options.host_pointers = host_pointers;
++            if (!sites_path.empty())
++                for (std::uint32_t a : read_entries(sites_path).main) options.hardware_sites.insert(a);
+             generate(translations, options);
+         }
+     } catch (const std::exception &error) {
+diff --git a/runtime/include/ps2/fpu.hpp b/runtime/include/ps2/fpu.hpp
+index 8a79bf8..82a7e2e 100644
+--- a/runtime/include/ps2/fpu.hpp
++++ b/runtime/include/ps2/fpu.hpp
+@@ -113,9 +113,8 @@ inline Result rsqrt(std::uint32_t a, std::uint32_t b) {
+ }
+ 
+ inline std::int32_t key(std::uint32_t x) {
+-    x = flush(x);
+-    const auto magnitude = static_cast<std::int32_t>(x & kAbs);
+-    return (x & kSign) ? -magnitude : magnitude;
++    const std::uint32_t minus = static_cast<std::uint32_t>(static_cast<std::int32_t>(x) >> 31), size = x & kAbs;
++    return static_cast<std::int32_t>(((size < 0x00800000u ? 0u : size) ^ minus) - minus);  // a denormal counts as zero, and the two zeros are equal
+ }
+ 
+ // max.s and min.s compare the raw bits as signed integers, with the order of two negative numbers reversed. Unlike
+@@ -157,13 +156,17 @@ inline std::uint32_t to_fixed(std::uint32_t x, int fraction) {
+     return negative ? 0u - v : v;
+ }
+ 
++// An integer with `fraction` (0 to 15) binary places as a float, cut off. Every integer is exact as a double, a power of two only changes
++// its exponent, and the result is never near the ends of the range: so its bits are moved into place without a division or a case.
+ inline std::uint32_t from_fixed(std::int32_t v, int fraction) {
+-    return from_double(static_cast<double>(v) / static_cast<double>(1u << fraction));
++    const std::uint64_t bits = std::bit_cast<std::uint64_t>(static_cast<double>(v));
++    const std::uint32_t r = static_cast<std::uint32_t>((bits & 0x7FFFFFFFFFFFFFFFull) >> 29) - ((896u + static_cast<std::uint32_t>(fraction)) << 23);
++    // A mask and not a choice: GCC makes a branch of that, one per lane of every ITOF, and in Eden each ends a translated block.
++    return (r | (static_cast<std::uint32_t>(v) & kSign)) & (0u - static_cast<std::uint32_t>(v != 0));
+ }
+ 
+ inline std::uint32_t cvt_w_s(std::uint32_t x) { return to_fixed(x, 0); }
+-// The console truncates this conversion (INT_MAX gives 0x4EFFFFFF, not the host's round-to-nearest
+-// 0x4F000000), so the exact double path runs on every host; it is not a hot operation.
++// The console truncates this conversion (INT_MAX gives 0x4EFFFFFF, not the host's round-to-nearest 0x4F000000).
+ inline std::uint32_t cvt_s_w(std::uint32_t v) { return from_fixed(static_cast<std::int32_t>(v), 0); }
+ 
+ // The Emotion Engine's own FPU (COP1), as the hardware tests show it. The functions above are shared with the vector
+@@ -270,9 +273,55 @@ inline Value mul_value(std::uint32_t a, std::uint32_t b) {
+     return {sign, e, static_cast<std::uint32_t>(p)};
+ }
+ 
++// The rules above as they are written down. The game's code runs the versions below them, which give the same bits and flags without a
++// branch per rule: on an AArch64 processor, and much more in an emulator of one, where every conditional branch ends a translated block, the
++// branches were most of the cost. tests/float_fast.cpp compares the two.
++namespace plain {
+ inline std::uint32_t add(std::uint32_t &fcr, std::uint32_t a, std::uint32_t b) { return pack(fcr, add_value(unpack(a), unpack(b))); }
+ inline std::uint32_t sub(std::uint32_t &fcr, std::uint32_t a, std::uint32_t b) { return add(fcr, a, b ^ kSign); }
+ inline std::uint32_t mul(std::uint32_t &fcr, std::uint32_t a, std::uint32_t b) { return pack(fcr, mul_value(a, b)); }
++}  // namespace plain
++inline __attribute__((noinline, cold)) std::uint32_t add_rare(std::uint32_t &fcr, std::uint32_t a, std::uint32_t b) { return plain::add(fcr, a, b); }
++inline __attribute__((noinline, cold)) std::uint32_t mul_rare(std::uint32_t &fcr, std::uint32_t a, std::uint32_t b) { return plain::mul(fcr, a, b); }
++
++// Not 0 when the exponent e of a result is outside 1 to 255
++inline std::uint32_t out_of_range(std::uint32_t e) { return (e | (e - 1u)) >> 8; }
++
++// The sum of two numbers with the larger one first, as sign, exponent and significand of each (a zero has the significand 0); `rare` becomes
++// not 0 when the result needs a flag. The smaller significand is cut off at one bit below the larger one's last, as in add_value().
++inline std::uint32_t add_ordered(std::uint32_t sign, std::uint32_t e, std::uint32_t m, std::uint32_t small_sign, std::uint32_t small_e, std::uint32_t small_m, std::uint32_t &rare) {
++    const std::uint32_t diff = e - small_e;
++    std::uint32_t mb = diff > 25u ? 0u : (small_m << 1) >> (diff & 31u);
++    const std::uint32_t minus = static_cast<std::uint32_t>(static_cast<std::int32_t>(sign ^ small_sign) >> 31);
++    mb = (mb ^ minus) - minus;
++    const std::uint32_t sum = (m << 1) + mb;
++    const std::uint32_t zeros = static_cast<std::uint32_t>(std::countl_zero(sum | 1u));
++    const std::uint32_t out = e + 7u - zeros;
++    const std::uint32_t r = sign + ((out - 1u) << 23) + ((sum << zeros) >> 8);
++    rare = sum ? out_of_range(out) : 0u;
++    return sum ? r : 0u;
++}
++
++inline std::uint32_t add(std::uint32_t &fcr, std::uint32_t a, std::uint32_t b) {
++    const bool swap = (b & kAbs) > (a & kAbs);
++    const std::uint32_t big = swap ? b : a, small = swap ? a : b;
++    const std::uint32_t e = exponent(big), se = exponent(small);
++    std::uint32_t rare;
++    const std::uint32_t r = add_ordered(big & kSign, e, mantissa(big), small & kSign, se, se ? mantissa(small) : 0u, rare);
++    rare |= (fcr & kCauseArithmetic) | (e ? 0u : 1u);  // both are zero: the sign has a rule of its own
++    if (rare) [[unlikely]] return add_rare(fcr, a, b);
++    return r;
++}
++inline std::uint32_t sub(std::uint32_t &fcr, std::uint32_t a, std::uint32_t b) { return add(fcr, a, b ^ kSign); }
++inline std::uint32_t mul(std::uint32_t &fcr, std::uint32_t a, std::uint32_t b) {
++    const std::uint32_t ea = exponent(a), eb = exponent(b), sign = (a ^ b) & kSign, mb = mantissa(b);
++    const std::uint64_t p = static_cast<std::uint64_t>(mantissa(a)) * mb - ((mb >> 1) & 1u);
++    const std::uint32_t high = static_cast<std::uint32_t>(p >> 47), e = ea + eb - 127u + high;
++    const std::uint32_t r = sign + ((e - 1u) << 23) + static_cast<std::uint32_t>(p >> (23u + high));
++    const bool some = (ea != 0u) & (eb != 0u);
++    if ((some ? out_of_range(e) : 0u) | (fcr & kCauseArithmetic)) [[unlikely]] return mul_rare(fcr, a, b);
++    return some ? r : sign;
++}
+ // The rare part of madd(): a product out of the range of a float, or cause bits to clear.
+ inline __attribute__((noinline)) std::uint32_t madd_flags(std::uint32_t &fcr, std::uint32_t acc, std::uint32_t a, std::uint32_t b) {
+     const Value product = mul_value(a, b);
+@@ -280,6 +329,7 @@ inline __attribute__((noinline)) std::uint32_t madd_flags(std::uint32_t &fcr, st
+     if (product.m) fcr |= kStickyUnderflow;
+     return pack(fcr, add_value(unpack(acc), {product.sign, 0, 0}));
+ }
++namespace plain {
+ inline std::uint32_t madd(std::uint32_t &fcr, std::uint32_t acc, std::uint32_t a, std::uint32_t b) {
+     const Value product = mul_value(a, b);
+     // Matrices are full of zeros, so a zero product has a short way of its own.
+@@ -287,6 +337,21 @@ inline std::uint32_t madd(std::uint32_t &fcr, std::uint32_t acc, std::uint32_t a
+     if (static_cast<std::uint32_t>(product.e - 1) >= 255u) [[unlikely]] return madd_flags(fcr, acc, a, b);
+     return pack(fcr, add_value(unpack(acc), product));
+ }
++}  // namespace plain
++inline __attribute__((noinline, cold)) std::uint32_t madd_rare(std::uint32_t &fcr, std::uint32_t acc, std::uint32_t a, std::uint32_t b) { return plain::madd(fcr, acc, a, b); }
++inline std::uint32_t madd(std::uint32_t &fcr, std::uint32_t acc, std::uint32_t a, std::uint32_t b) {
++    const std::uint32_t ea = exponent(a), eb = exponent(b), sign = (a ^ b) & kSign, mb = mantissa(b), ec = exponent(acc);
++    const std::uint64_t p = static_cast<std::uint64_t>(mantissa(a)) * mb - ((mb >> 1) & 1u);
++    const std::uint32_t high = static_cast<std::uint32_t>(p >> 47), ep = ea + eb - 127u + high, mp = static_cast<std::uint32_t>(p >> (23u + high));
++    const bool some = (ea != 0u) & (eb != 0u);
++    // the product as one number that compares by size, like the bits of a float
++    const std::uint32_t product = ((ep - 1u) << 23) + mp, mc = ec ? mantissa(acc) : 0u;
++    const bool swap = product > (acc & kAbs);
++    std::uint32_t rare;
++    const std::uint32_t r = add_ordered(swap ? sign : acc & kSign, swap ? ep : ec, swap ? mp : mc, swap ? acc & kSign : sign, swap ? ec : ep, swap ? mc : mp, rare);
++    if ((some ? rare | out_of_range(ep) : 0u) | (fcr & kCauseArithmetic)) [[unlikely]] return madd_rare(fcr, acc, a, b);
++    return some ? r : ec ? acc : acc & sign;
++}
+ // acc - a * b is acc + (-a) * b: the sign has no part in the multiplier.
+ inline std::uint32_t msub(std::uint32_t &fcr, std::uint32_t acc, std::uint32_t a, std::uint32_t b) { return madd(fcr, acc, a ^ kSign, b); }
+ 
+diff --git a/runtime/include/ps2/generated.hpp b/runtime/include/ps2/generated.hpp
+index d7c9849..0d98b94 100644
+--- a/runtime/include/ps2/generated.hpp
++++ b/runtime/include/ps2/generated.hpp
+@@ -7,6 +7,7 @@
+ #include "vu.hpp"
+ 
+ #include <cstdint>
++#include <initializer_list>
+ 
+ namespace ps2 {
+ 
+@@ -95,6 +96,7 @@ void crt_strncpy(Cpu &c, std::uint32_t ret);
+ void crt_strlen(Cpu &c, std::uint32_t ret);
+ void spin_ram(Cpu &c, std::uint32_t site, std::uint32_t addr);  // system.cpp: a waiting loop on memory skips whole turns
+ void spin_ram_affine(Cpu &c, std::uint32_t site, std::uint32_t addr, std::uint32_t word, std::uint32_t a, std::uint32_t b);  // the same for a loop whose call moves `word` to a*word + b each turn
++void spin_ram_all(Cpu &c, std::uint32_t site, std::initializer_list<std::uint32_t> addrs);  // and for a loop that loads from several places, all of which must be memory
+ inline bool preempt_at(Cpu &c, std::uint32_t target) {
+     // Leave c.pc alone: replay hashes it and generated calls can keep their
+     // actual continuation in the host stack across many time slices.
+@@ -130,6 +132,50 @@ using ProgramFn = void (*)(Vu0Regs &, std::uint8_t *);
+ ProgramFn vu0_compiled_fn(std::uint32_t address);
+ }
+ 
++// A register that translated code uses as an address through a host pointer (recomp/host_pointers.hpp) points neither into main memory nor
++// into the scratchpad: a device or a mirror. The interpreter goes on at c.pc and hands back to translated code where it can. `entry` holds
++// the plain instructions of the block that are not charged yet, pending << 2 | 1 (interp.hpp, interpret_from), so the clock stays exact.
++void off_ram(Cpu &c, std::uint32_t entry, std::uint32_t depth);
++
++#ifndef PS2_LIVE_EE
++// The checked accesses for code that keeps the cycle count in a local variable (`bud`): the slow way, a device or a mirror of main memory,
++// can look at the clock and move it.
++#define PS2_LOAD_AT(bits)                                                                                          \
++    PS2_INLINE std::uint##bits##_t ld##bits##_at(Cpu &c, std::int32_t &bud, std::uint32_t a) {                     \
++        if (a < kRamSize) return load<std::uint##bits##_t>(PS2_RAM + a);                                           \
++        c.budget = bud;                                                                                            \
++        const std::uint##bits##_t v = ld##bits(a);                                                                 \
++        bud = c.budget;                                                                                            \
++        return v;                                                                                                  \
++    }
++#define PS2_STORE_AT(bits)                                                                                         \
++    PS2_INLINE void st##bits##_at(Cpu &c, std::int32_t &bud, std::uint32_t a, std::uint##bits##_t v) {             \
++        c.budget = bud;                                                                                            \
++        st##bits(a, v);                                                                                            \
++        bud = c.budget;                                                                                            \
++    }
++PS2_LOAD_AT(8)
++PS2_LOAD_AT(16)
++PS2_LOAD_AT(32)
++PS2_LOAD_AT(64)
++PS2_STORE_AT(8)
++PS2_STORE_AT(16)
++PS2_STORE_AT(32)
++PS2_STORE_AT(64)
++#undef PS2_LOAD_AT
++#undef PS2_STORE_AT
++PS2_INLINE void ld128_at(Cpu &c, std::int32_t &bud, std::uint32_t a, Reg128 &out) {
++    c.budget = bud;
++    ld128(a, out);
++    bud = c.budget;
++}
++PS2_INLINE void st128_at(Cpu &c, std::int32_t &bud, std::uint32_t a, const Reg128 &v) {
++    c.budget = bud;
++    st128(a, v);
++    bud = c.budget;
++}
++#endif
++
+ inline void set32(Reg128 &r, std::uint32_t v) { r.sd[0] = static_cast<std::int32_t>(v); }
+ inline void set64(Reg128 &r, std::uint64_t v) { r.d[0] = v; }
+ 
+diff --git a/runtime/include/ps2/memory.hpp b/runtime/include/ps2/memory.hpp
+index cc45985..2283d4f 100644
+--- a/runtime/include/ps2/memory.hpp
++++ b/runtime/include/ps2/memory.hpp
+@@ -23,8 +23,14 @@ extern std::uint8_t *g_live_spr;
+ #define PS2_RAM g_live_ram
+ #define PS2_SPR g_live_spr
+ #else
++#if defined(__SWITCH__)
++// Known to be in this program: its address is formed directly instead of loaded from a table
++extern std::uint8_t g_ram[] __attribute__((visibility("hidden")));
++extern std::uint8_t g_spr[] __attribute__((visibility("hidden")));
++#else
+ extern std::uint8_t g_ram[];
+ extern std::uint8_t g_spr[];
++#endif
+ #define PS2_RAM g_ram
+ #define PS2_SPR g_spr
+ #endif
+@@ -254,6 +260,43 @@ PS2_INLINE void st128(std::uint32_t a, const Reg128 &v) {
+ #endif
+ #endif
+ 
++// Accesses through a host pointer (recomp/codegen.cpp, "Host pointers"). The translation checks a register once, when an address is first
++// formed with it, and keeps the host address it stands for; every access through it is then one instruction. Every access goes through this
++// union: the sizes may overlap one another, but nothing in guest memory is a register of the processor, so a store here does not make the
++// compiler read the registers again.
++union GuestCell {
++    enum class Byte : std::uint8_t {} b;
++    std::uint16_t h;
++    std::uint32_t w;
++    std::uint64_t d;
++    u64x2 q;
++};
++using GuestCellAt __attribute__((aligned(1))) = GuestCell;
++PS2_INLINE const GuestCellAt *cell(const std::uint8_t *p) { return reinterpret_cast<const GuestCellAt *>(p); }
++PS2_INLINE GuestCellAt *cell(std::uint8_t *p) { return reinterpret_cast<GuestCellAt *>(p); }
++// LQ, SQ and the like ignore the low four bits of the address. Main memory and the scratchpad are aligned to pages, so the host address has the same.
++PS2_INLINE std::uint8_t *cell16(const std::uint8_t *p) { return reinterpret_cast<std::uint8_t *>(reinterpret_cast<std::uintptr_t>(p) & ~std::uintptr_t{15}); }
++
++PS2_INLINE std::uint8_t hld8(const std::uint8_t *p) { return static_cast<std::uint8_t>(cell(p)->b); }
++PS2_INLINE std::uint16_t hld16(const std::uint8_t *p) { return cell(p)->h; }
++PS2_INLINE std::uint32_t hld32(const std::uint8_t *p) { return cell(p)->w; }
++PS2_INLINE std::uint64_t hld64(const std::uint8_t *p) { return cell(p)->d; }
++PS2_INLINE void hld128(const std::uint8_t *p, Reg128 &out) { out.ud2 = reinterpret_cast<const GuestCell *>(cell16(p))->q; }
++PS2_INLINE void hst8(std::uint8_t *p, std::uint8_t v) { cell(p)->b = static_cast<GuestCell::Byte>(v); }
++PS2_INLINE void hst16(std::uint8_t *p, std::uint16_t v) { cell(p)->h = v; }
++PS2_INLINE void hst32(std::uint8_t *p, std::uint32_t v) { cell(p)->w = v; }
++PS2_INLINE void hst64(std::uint8_t *p, std::uint64_t v) { cell(p)->d = v; }
++PS2_INLINE void hst128(std::uint8_t *p, const Reg128 &v) { reinterpret_cast<GuestCell *>(cell16(p))->q = v.ud2; }
++
++// A register that is not below the end of main memory: true when it lies in the scratchpad (`p` then points there), and also when it is in
++// main memory after all (the test in front of this one looks at several registers at once).
++PS2_INLINE bool host_other(std::uint8_t *&p, std::uint32_t a) {
++    if (a < kRamSize) return true;
++    if ((a >> 14) != (kScratchpadBase >> 14)) return false;
++    p = PS2_SPR + (a & (kScratchpadSize - 1));
++    return true;
++}
++
+ inline std::uint64_t mask_below(std::uint32_t bits) { return bits >= 64 ? ~0ull : (1ull << bits) - 1; }
+ 
+ // $sp-relative fast path (Phase 2 M1.4, PS2_RECOMP_FAST_SP=1): skips mirror/scratchpad branches when
+@@ -329,6 +372,42 @@ PS2_INLINE void st128_sp(std::uint32_t a, const Reg128 &v) {
+ #endif
+ }
+ 
++// The unaligned loads and stores, through a host pointer
++PS2_INLINE void hlwl(Reg128 &rt, const std::uint8_t *p) {
++    const std::uint32_t k = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(p) & 3u), shift = (3u - k) * 8u;
++    rt.sd[0] = static_cast<std::int32_t>((hld32(p - k) << shift) | (rt.w[0] & static_cast<std::uint32_t>(mask_below(shift))));
++}
++PS2_INLINE void hlwr(Reg128 &rt, const std::uint8_t *p) {
++    const std::uint32_t k = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(p) & 3u), shift = k * 8u;
++    const std::uint32_t v = (hld32(p - k) >> shift) | (rt.w[0] & ~static_cast<std::uint32_t>(mask_below(32 - shift)));
++    if (shift == 0) rt.sd[0] = static_cast<std::int32_t>(v);
++    else rt.w[0] = v;
++}
++PS2_INLINE void hldl(Reg128 &rt, const std::uint8_t *p) {
++    const std::uint32_t k = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(p) & 7u), shift = (7u - k) * 8u;
++    rt.d[0] = (hld64(p - k) << shift) | (rt.d[0] & mask_below(shift));
++}
++PS2_INLINE void hldr(Reg128 &rt, const std::uint8_t *p) {
++    const std::uint32_t k = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(p) & 7u), shift = k * 8u;
++    rt.d[0] = (hld64(p - k) >> shift) | (rt.d[0] & ~mask_below(64 - shift));
++}
++PS2_INLINE void hswl(const Reg128 &rt, std::uint8_t *p) {
++    const std::uint32_t k = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(p) & 3u), shift = (3u - k) * 8u;
++    hst32(p - k, (rt.w[0] >> shift) | (hld32(p - k) & ~static_cast<std::uint32_t>(mask_below(32 - shift))));
++}
++PS2_INLINE void hswr(const Reg128 &rt, std::uint8_t *p) {
++    const std::uint32_t k = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(p) & 3u), shift = k * 8u;
++    hst32(p - k, (rt.w[0] << shift) | (hld32(p - k) & static_cast<std::uint32_t>(mask_below(shift))));
++}
++PS2_INLINE void hsdl(const Reg128 &rt, std::uint8_t *p) {
++    const std::uint32_t k = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(p) & 7u), shift = (7u - k) * 8u;
++    hst64(p - k, (rt.d[0] >> shift) | (hld64(p - k) & ~mask_below(64 - shift)));
++}
++PS2_INLINE void hsdr(const Reg128 &rt, std::uint8_t *p) {
++    const std::uint32_t k = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(p) & 7u), shift = k * 8u;
++    hst64(p - k, (rt.d[0] << shift) | (hld64(p - k) & mask_below(shift)));
++}
++
+ inline void lwl(Reg128 &rt, std::uint32_t a) {
+     const std::uint32_t shift = (3u - (a & 3u)) * 8u;
+     const std::uint32_t mem = ld32(a & ~3u);
+diff --git a/runtime/src/hw.cpp b/runtime/src/hw.cpp
+index ddbcd4a..631a463 100644
+--- a/runtime/src/hw.cpp
++++ b/runtime/src/hw.cpp
+@@ -470,9 +470,13 @@ std::uint32_t read_intc_stat() {
+ }
+ 
+ // PS2_HW_READ_STATS=1: count read32 per address and print the most read ones every 4M reads (finds register polling loops)
++signed char g_read_stats = -1;  // not looked up yet
+ void note_read(std::uint32_t a) {
+-    static const bool on = std::getenv("PS2_HW_READ_STATS") != nullptr;
+-    if (!on) [[likely]] return;
++    if (!g_read_stats) [[likely]] return;
++    if (g_read_stats < 0) {
++        g_read_stats = std::getenv("PS2_HW_READ_STATS") != nullptr;
++        if (!g_read_stats) return;
++    }
+     static std::map<std::uint32_t, std::uint64_t> counts;
+     static std::uint64_t total = 0;
+     ++counts[a];
+diff --git a/runtime/src/interp.cpp b/runtime/src/interp.cpp
+index fb21339..c484ee0 100644
+--- a/runtime/src/interp.cpp
++++ b/runtime/src/interp.cpp
+@@ -8,6 +8,7 @@
+ #include "ps2/os.hpp"
+ #include "ps2/system.hpp"
+ 
++#include "host_pointers.hpp"
+ #include "r5900.hpp"
+ 
+ #include <algorithm>
+@@ -15,6 +16,10 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <fstream>
++#include <map>
++#include <set>
++#include <string>
+ #include <unordered_map>
+ 
+ // GCC cannot keep these tail calls in a build instrumented for profiling (-fprofile-generate, PS2_PGO_GEN)
+@@ -117,7 +122,21 @@ bool condition(Cpu &c, const Insn &i) {
+ // stopped (an instruction the translator does not do either).
+ template <recomp::Op OpCode = Count> bool simple_exec(Cpu &c, const Insn &i);
+ 
++// PS2_HW_SITES (interp.hpp)
++bool g_sites_on = false, g_sites_known = false;
++std::set<std::uint32_t> g_sites;
++std::map<std::uint32_t, std::uint64_t> g_off_ram;  // where translated code left with off_ram(), and how often
++
++void note_site(Cpu &c, const Insn &i) {
++    const auto m = recomp::hostptr::access(i);
++    if (!m) return;
++    const std::uint32_t base = c.r[m->base].w[0];
++    if (base < kRamSize || (base >> 14) == (kScratchpadBase >> 14)) return;
++    g_sites.insert(i.pc);
++}
++
+ bool simple(Cpu &c, const Insn &i) {
++    if (g_sites_on) [[unlikely]] note_site(c, i);
+     if (!g_turn_trace) [[likely]] return simple_exec(c, i);
+     const bool load = i.op == Lb || i.op == Lbu || i.op == Lh || i.op == Lhu || i.op == Lw || i.op == Lwu || i.op == Ld || i.op == Lq ||
+                       i.op == Lwc1 || i.op == Lqc2;
+@@ -773,6 +792,39 @@ std::uint32_t g_reported = 0;
+ 
+ void interpret(Cpu &c, std::uint32_t, std::uint32_t depth) { PS2_MUSTTAIL return interpret_from(c, c.pc, depth); }
+ 
++void off_ram(Cpu &c, std::uint32_t entry, std::uint32_t depth) {
++    std::uint64_t &times = g_off_ram[c.pc];
++    if (!times++ && g_off_ram.size() <= 20)
++        std::fprintf(stderr, "[ram] the code at 0x%08X uses a register that points to a device or a mirror: interpreted from there (--hardware-sites makes it faster)\n", c.pc);
++    PS2_MUSTTAIL return interpret_from(c, entry, depth);
++}
++
++void hardware_sites_report() {
++    if (!g_off_ram.empty()) {
++        std::uint64_t all = 0;
++        for (const auto &[pc, times] : g_off_ram) all += times;
++        std::fprintf(stderr, "[ram] %llu times, at %zu places, translated code left for the interpreter because of a device or a mirror:", static_cast<unsigned long long>(all), g_off_ram.size());
++        std::size_t shown = 0;
++        for (const auto &[pc, times] : g_off_ram)
++            if (shown++ < 24) std::fprintf(stderr, " %08X x%llu", pc, static_cast<unsigned long long>(times));
++        std::fprintf(stderr, "\n");
++    }
++    const std::string path = os::env("PS2_HW_SITES");
++    if (path.empty()) return;
++    const std::size_t seen = g_sites.size();
++    {
++        std::ifstream in(os::path(path));
++        for (std::string word; in >> word;) g_sites.insert(static_cast<std::uint32_t>(std::strtoul(word.c_str(), nullptr, 16)));
++    }
++    std::ofstream out(os::path(path), std::ios::trunc);
++    char text[16];
++    for (const std::uint32_t pc : g_sites) {
++        std::snprintf(text, sizeof text, "%x%c", pc, 10);
++        out << text;
++    }
++    std::fprintf(stderr, "[ram] %zu places reach a device or a mirror in this run, %zu in %s\n", seen, g_sites.size(), path.c_str());
++}
++
+ void interpret_from(Cpu &c, std::uint32_t start, std::uint32_t depth) {
+     // A translated block interrupted by a code change passes its uncharged instruction count in place of an aligned PC.
+     std::uint32_t pending = (start & 1u) ? start >> 2 : 0u;
+@@ -788,11 +840,16 @@ void interpret_from(Cpu &c, std::uint32_t start, std::uint32_t depth) {
+         std::fprintf(stderr, "[interp] interpreting at 0x%08X (ra 0x%08X, frame %llu)\n", pc, c.r[31].w[0], static_cast<unsigned long long>(frame_count()));
+     }
+     if (!pending && ee::live::nothing_at(pc)) [[unlikely]] return missing_code(c, pc);
++    if (!g_sites_known) {
++        g_sites_known = true;
++        g_sites_on = !os::env("PS2_HW_SITES").empty();
++    }
+     const bool forced_any = interp_forced_any();
+-    const bool native = ee::tier1::supported && ee::tier1::enabled();
++    const bool native = ee::tier1::supported && ee::tier1::enabled() && !g_sites_on;
+     const Labels *labels = labels_for(pc);
+     std::uint32_t seen_epoch = modules_epoch();
+-    bool resumed = pending != 0;
++    const bool home = (start & 1u) != 0;  // came out of the middle of translated code, so there is some to go back to
++    bool resumed = home;
+     bool check = false;          // at the start of a block that a branch reached: look for translated code
+     std::uint32_t from = pc;     // the branch that reached it
+ 
+@@ -801,7 +858,7 @@ void interpret_from(Cpu &c, std::uint32_t start, std::uint32_t depth) {
+         // (a module was added): a look into the modules costs about as much as a hundred instructions.
+         if (check) {
+             bool look = false;
+-            if (forced_any || resumed) { look = true; resumed = false; }
++            if (forced_any || resumed) { look = true; }
+             else if (const std::uint32_t epoch = modules_epoch(); epoch != seen_epoch) {
+                 seen_epoch = epoch;
+                 look = true;
+diff --git a/runtime/src/interp.hpp b/runtime/src/interp.hpp
+index 469d888..4a1af08 100644
+--- a/runtime/src/interp.hpp
++++ b/runtime/src/interp.hpp
+@@ -17,6 +17,11 @@ extern bool g_turn_trace;
+ // at c.pc with pending plain instructions still to charge, so Count advances at the same point as in an uninterrupted block.
+ void interpret_from(Cpu &c, std::uint32_t start, std::uint32_t depth);
+ 
++// PS2_HW_SITES=<file>: the loads and stores whose base register points neither into main memory nor into the scratchpad are collected by
++// address while the interpreter runs them (PS2_INTERP_RANGE=all: every one the game makes) and added to the file at the end of the run.
++// eerecomp --hardware-sites keeps the checked access for them. The report also names what off_ram() saw.
++void hardware_sites_report();
++
+ // A call into the code at `target` that leaves c.pc alone, the way translated code calls the units of its own image: it does not set
+ // c.pc, which therefore keeps its older value for as long as the callee does not set it. That value is part of a replay's checkpoint, so
+ // the interpreter does the same: a replay recorded with translated code must go on matching when the interpreter runs a piece of it.
+diff --git a/runtime/src/kernel.cpp b/runtime/src/kernel.cpp
+index e32b385..2baf208 100644
+--- a/runtime/src/kernel.cpp
++++ b/runtime/src/kernel.cpp
+@@ -1210,12 +1210,37 @@ const char *refuse_handler(std::uint32_t handler) {
+ // call, with its registers and the memory as they are now. It gives up at anything but plain arithmetic, branches and loads from main
+ // memory or the scratchpad (not through the uncached mirrors: those reads let the IOP catch up), so nothing was stored; and the
+ // thread must come back to the same place with every register as it was. PS2_NO_YIELD_SKIP=1 switches it off.
+-static bool idle_round(const ThreadContext &from, std::uint32_t priority, std::uint64_t &path) {
++//
++// What was found for a thread is kept with everything it was found from: the place, the registers and what the loads gave. As long as those are
++// the same, so is the answer (the code itself is taken as fixed, as all of the translated program is).
++struct Followed {
++    std::uint32_t pc = 1, priority = 0;  // 1: nothing kept
++    std::uint64_t r[32] = {}, path = 0;  // `path`: a number for the instructions it went through
++    struct Load {
++        std::uint32_t at = 0, size = 0;
++        std::uint64_t value = 0;
++    } load[8];
++    unsigned loads = 0;
++};
++static std::uint64_t load_raw(std::uint32_t at, std::uint32_t size) { return size == 8u ? ld64(at) : size == 4u ? ld32(at) : size == 2u ? ld16(at) : ld8(at); }
++static bool same_round(const Followed &f, const Reg128 (&from)[32], std::uint32_t at, std::uint32_t priority) {
++    if (f.pc != at || f.priority != priority) return false;
++    std::uint64_t change = 0;
++    for (int i = 1; i < 32; ++i) change |= f.r[i] ^ from[i].d[0];
++    if (change) return false;
++    for (unsigned i = 0; i < f.loads; ++i)
++        if (load_raw(f.load[i].at, f.load[i].size) != f.load[i].value) return false;
++    return true;
++}
++static bool idle_round(const Reg128 (&from)[32], std::uint32_t at, std::uint32_t priority, Followed &found) {
++    found.pc = 1;
++    found.loads = 0;
++    std::uint64_t path = 1469598103934665603ull;
+     std::uint64_t r[32];
+-    for (int i = 0; i < 32; ++i) r[i] = from.r[i].d[0];
++    for (int i = 0; i < 32; ++i) r[i] = from[i].d[0];
+     const auto word = [&](unsigned i) { return static_cast<std::uint32_t>(r[i]); };
+     const auto sx = [](std::uint32_t v) { return static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(v))); };
+-    std::uint32_t pc = from.pc & ~kUnwind, target = 0;
++    std::uint32_t pc = at, target = 0;
+     bool slot = false;  // the next instruction is the delay slot of a taken branch or a jump to `target`
+     for (int steps = 0; steps < 256; ++steps) {
+         if (pc >= kRamSize || (pc & 3u)) return false;
+@@ -1278,17 +1303,26 @@ static bool idle_round(const ThreadContext &from, std::uint32_t priority, std::u
+             const std::uint32_t a = word(rs) + simm, size = op == 0x37 ? 8u : (op & 3u) == 0u ? 1u : (op & 3u) == 1u ? 2u : 4u;
+             if ((a & (size - 1u)) || !(a < kRamSize || (a >> 14) == (kScratchpadBase >> 14))) return false;
+             out = rt;
+-            v = op == 0x20 ? sx(static_cast<std::uint32_t>(static_cast<std::int8_t>(ld8(a)))) : op == 0x21 ? sx(static_cast<std::uint32_t>(static_cast<std::int16_t>(ld16(a))))
+-              : op == 0x23 ? sx(ld32(a)) : op == 0x24 ? ld8(a) : op == 0x25 ? ld16(a) : op == 0x27 ? ld32(a) : ld64(a);
++            const std::uint64_t raw = load_raw(a, size);
++            if (found.loads < std::size(found.load)) found.load[found.loads] = {a, size, raw};
++            ++found.loads;
++            v = op == 0x20 ? sx(static_cast<std::uint32_t>(static_cast<std::int8_t>(raw))) : op == 0x21 ? sx(static_cast<std::uint32_t>(static_cast<std::int16_t>(raw)))
++              : op == 0x23 ? sx(static_cast<std::uint32_t>(raw)) : raw;
+             break;
+         }
+         default: return false;
+         }
+         if (ends) {
+-            if (slot || word(3) != 0x2Bu || (word(4) & static_cast<std::uint32_t>(kMaxPriority - 1)) != priority || pc + 4u != (from.pc & ~kUnwind)) return false;
++            if (slot || word(3) != 0x2Bu || (word(4) & static_cast<std::uint32_t>(kMaxPriority - 1)) != priority || pc + 4u != at) return false;
+             r[2] = priority;
+             for (int i = 1; i < 32; ++i)
+-                if (r[i] != from.r[i].d[0]) return false;
++                if (r[i] != from[i].d[0]) return false;
++            found.path = path;
++            if (found.loads <= std::size(found.load)) {  // else it is followed again every time
++                std::memcpy(found.r, r, sizeof r);
++                found.pc = at;
++                found.priority = priority;
++            }
+             return true;
+         }
+         if (slot && jump) return false;
+@@ -1313,28 +1347,33 @@ static void skip_idle_rounds(Cpu &c, Thread &running, int priority) {
+     if (off || g_in_handler || running.priority != priority || running.status != kRun || g_reschedule || !g_pending_alarms.empty() || g_pace_until) return;
+     if (interrupts_enabled() && (hw::intc_pending() || hw::dmac_pending())) return;  // served as this call returns
+     // One thread of the ring does it, the one with the lowest number, so that a round is what lies between two of its calls.
+-    for (const auto &[id, t] : g_threads) {
+-        if (id == running.id) break;
+-        if (t.priority == priority && t.status == kReady) return;
+-    }
++    for (const Thread *t : g_thread_list)
++        if (t->id < running.id && t->priority == priority && t->status == kReady) return;
+     // What a round costs is measured, not worked out: the cycles between two calls of the same thread in one slice with the same rounds
+     // on paper. It depends on the instructions the threads go through and on nothing else. An interrupt handler that ran in between adds
+-    // to it, so the lowest figure is the round alone, and rounds are only skipped right after one that cost just that.
++    // to it, so the lowest figure is the round alone. Rounds are skipped right after one that cost just that, and once the figure has come up
++    // often enough to be sure of, from the first call of a slice on.
+     static std::uint64_t last_path = 0, last_slice = ~0ull, known_path = 0;
+     static std::int32_t last_budget = 0;
+     static std::int64_t known_cost = 0;
++    static unsigned known_times = 0;
++    static Followed followed[16];
+     std::uint64_t path = 1469598103934665603ull;
+-    ThreadContext now;
+-    save_context(c, now);
++    const auto waits = [&](int id, const Reg128 (&r)[32], std::uint32_t pc) {
++        Followed &f = followed[static_cast<unsigned>(id) % std::size(followed)];
++        if (!same_round(f, r, pc & ~kUnwind, static_cast<std::uint32_t>(priority)) && !idle_round(r, pc & ~kUnwind, static_cast<std::uint32_t>(priority), f)) return false;
++        path = (path ^ f.path) * 1099511628211ull;
++        return true;
++    };
+     int ring = 1;
+-    bool idle = idle_round(now, static_cast<std::uint32_t>(priority), path);
++    bool idle = waits(running.id, c.r, c.pc);
+     for (auto it = g_thread_list.begin(); idle && it != g_thread_list.end(); ++it) {
+         const Thread &t = **it;
+         if (&t == &running || t.status != kReady) continue;
+         if (t.priority < priority) idle = false;
+         if (t.priority != priority) continue;
+         ++ring;
+-        idle = idle_round(t.context, static_cast<std::uint32_t>(priority), path);
++        idle = waits(t.id, t.context.r, t.context.pc);
+     }
+     if (!idle) {
+         last_slice = ~0ull;
+@@ -1343,13 +1382,15 @@ static void skip_idle_rounds(Cpu &c, Thread &running, int priority) {
+     std::int64_t cost = 0;
+     if (last_slice == slice_number() && last_path == path && last_budget > c.budget) {
+         cost = static_cast<std::int64_t>(last_budget) - c.budget;
+-        if (known_path != path || cost < known_cost) known_cost = cost;
++        if (known_path != path || cost < known_cost) known_cost = cost, known_times = 0;
+         known_path = path;
++        known_times += cost == known_cost;
+     }
+     // Every turn of the main loop also brings the IOP up to date (system.cpp, step), and what it does can end the wait: the film's sound
+     // thread asks the IOP 666 times a frame how far the sound is, and waits for each answer. So the IOP runs ahead, up to where the EE
+     // could notice.
+-    const std::int64_t whole = cost && cost == known_cost ? (static_cast<std::int64_t>(c.budget) - 1) / cost * cost : 0;
++    const bool sure = known_path == path && (known_times >= 32u || (cost && cost == known_cost));
++    const std::int64_t whole = sure ? (static_cast<std::int64_t>(c.budget) - 1) / known_cost * known_cost : 0;
+     const std::int64_t room = whole > 0 ? iop_ahead(whole) : 0;
+     if (const std::int64_t rounds = room / std::max<std::int64_t>(known_cost, 1); rounds > 0) {
+         c.budget -= static_cast<std::int32_t>(rounds * known_cost);
+diff --git a/runtime/src/memory.cpp b/runtime/src/memory.cpp
+index bc33aed..ba28e5d 100644
+--- a/runtime/src/memory.cpp
++++ b/runtime/src/memory.cpp
+@@ -18,8 +18,23 @@
+ 
+ namespace ps2 {
+ 
+-alignas(4096) std::uint8_t g_ram[kRamSize + 64];
+-alignas(4096) std::uint8_t g_spr[kScratchpadSize];
++// Room on both sides of main memory and the scratchpad. Translated code checks that a register points into one of them and then uses it with
++// the offsets of its instructions, and adds small constants to it, without looking again (recomp/codegen.cpp, kMaxLevel). An address a
++// program forms that way can only leave them by a fault of the program, which a console answers with an exception; here it ends in the room.
++#if (defined(__ELF__) || defined(_WIN32)) && !defined(__EMSCRIPTEN__)
++#define PS2_ZONE 0x50000
++alignas(4096) std::uint8_t g_arena[PS2_ZONE + kRamSize + PS2_ZONE + kScratchpadSize + PS2_ZONE];
++#define PS2_STR2(x) #x
++#define PS2_STR(x) PS2_STR2(x)
++asm(".globl _ZN3ps25g_ramE\n"
++    ".set _ZN3ps25g_ramE, _ZN3ps27g_arenaE + " PS2_STR(PS2_ZONE) "\n"
++    ".globl _ZN3ps25g_sprE\n"
++    ".set _ZN3ps25g_sprE, _ZN3ps27g_arenaE + " PS2_STR(PS2_ZONE) " + 0x2000000 + " PS2_STR(PS2_ZONE) "\n");
++static_assert(kRamSize == 0x2000000u);
++#else
++alignas(4096) std::uint8_t g_ram[kRamSize + 0x50000];
++alignas(4096) std::uint8_t g_spr[kScratchpadSize + 0x50000];
++#endif
+ alignas(4096) std::uint8_t g_vu0_code[4096];
+ alignas(4096) std::uint8_t g_vu0_mem[4096];
+ alignas(4096) std::uint8_t g_vu1_code[16384];
+@@ -643,11 +658,24 @@ std::uint16_t slow_ld16(std::uint32_t a) {
+     if (g_loop_reads) [[unlikely]] loop_read(a);
+     return load_fast<std::uint16_t>(a);
+ }
++// The two addresses that matter for speed, straight to where the long way through load_fast(), read_slow() and resolve() ends up: main
++// memory through an uncached mirror (games ask the IOP for an answer there in a loop) and the registers of the EE and the GS.
++inline bool device(std::uint32_t a) { return (a >> 16) == 0x1000u || (a >> 16) == 0x1200u; }
++
+ std::uint32_t slow_ld32(std::uint32_t a) {
+     if (g_loop_reads) [[unlikely]] loop_read(a);
++    if ((a >> 29) == 1u) {
++        ++hw::g_slow_seq;
++        sync_iop_for_read();
++        return load<std::uint32_t>(g_ram + (a & (kRamSize - 1)));
++    }
+     if (a - kIpuBase < 0x40u) return ipu_load32(a);
+     // INTC_STAT is read in a tight loop by every game that waits for the next picture (sceGsSyncV): a short way for it, same value
+     if (a == 0x1000F000u || a == 0xB000F000u) return hw::read_intc_stat();
++    if (device(a)) {
++        ++hw::g_slow_seq;
++        return hw::read32(a & ~3u) >> ((a & 3u) * 8u);
++    }
+     return load_fast<std::uint32_t>(a);
+ }
+ std::uint64_t slow_ld64(std::uint32_t a) {
+@@ -674,6 +702,10 @@ void slow_ld128(std::uint32_t a, Reg128 &out) {
+ [[gnu::noinline]] void slow_st16(std::uint32_t a, std::uint16_t v) { store_fast(a, v); }
+ [[gnu::noinline]] void slow_st32(std::uint32_t a, std::uint32_t v) {
+     if (a - kIpuBase < 0x40u) return ipu_store32(a, v);
++    if (device(a)) {
++        ++hw::g_slow_seq;
++        return hw::write32(a, v);
++    }
+     store_fast(a, v);
+ }
+ [[gnu::noinline]] void slow_st64(std::uint32_t a, std::uint64_t v) {
+diff --git a/runtime/src/system.cpp b/runtime/src/system.cpp
+index c75768a..fff205e 100644
+--- a/runtime/src/system.cpp
++++ b/runtime/src/system.cpp
+@@ -577,10 +577,14 @@ void load_context(Cpu &c, const ThreadContext &t) {
+     c.fcr31 = t.fcr31;
+ }
+ 
+-std::uint64_t now() { return g_base + static_cast<std::uint64_t>((g_given - g_cpu.budget) * 100 / g_ee_speed); }
++// At the console's own speed the division gives back what went in; it was most of the cost of a function called ten thousand times a frame.
++std::uint64_t now() {
++    const std::int64_t used = g_given - g_cpu.budget;
++    return g_base + static_cast<std::uint64_t>(g_ee_speed == 100 ? used : used * 100 / g_ee_speed);
++}
+ std::int64_t slice_used() { return g_given - g_cpu.budget; }
+ std::uint64_t slice_number() { return g_slices; }
+-std::uint64_t now_at(std::int64_t used) { return g_base + static_cast<std::uint64_t>(used * 100 / g_ee_speed); }
++std::uint64_t now_at(std::int64_t used) { return g_base + static_cast<std::uint64_t>(g_ee_speed == 100 ? used : used * 100 / g_ee_speed); }
+ 
+ std::uint64_t rtc_seconds() {
+     if (g_options.rtc_epoch) return g_options.rtc_epoch + now() / kEeClock;
+@@ -699,6 +703,15 @@ void spin_ram(Cpu &c, std::uint32_t site, std::uint32_t addr) {
+ // The same for a loop that also calls a leaf moving one word of memory to a*x + b each turn (codegen.cpp, affine_leaf; Tekken Tag's
+ // frame wait advances a random number while it waits): the skipped turns move the word by as many steps, composed by squaring, so
+ // memory ends as if they had run. Not when the word is the one the loop waits on.
++// A loop that calls a function which only loads and computes (codegen.cpp, pure_leaf). The game's sound thread waits for each answer of the
++// IOP in one: 4 % of the emulation thread in Vice City's gameplay.
++void spin_ram_all(Cpu &c, std::uint32_t site, std::initializer_list<std::uint32_t> addrs) {
++    if (spin_off()) return;
++    for (const std::uint32_t a : addrs)
++        if (!main_ram(a)) return;
++    spin_turns(c, site);
++}
++
+ void spin_ram_affine(Cpu &c, std::uint32_t site, std::uint32_t addr, std::uint32_t word, std::uint32_t a, std::uint32_t b) {
+     if (spin_off() || !main_ram(addr) || !main_ram(word) || (addr & ~3u) == (word & ~3u)) return;
+     std::uint64_t n = spin_turns(c, site);
+@@ -1451,15 +1464,14 @@ void thread_tune(Who who) {
+     (void)who;
+ #endif
+ #if defined(__aarch64__)
+-    // Milestone 3.1: hardware flush-to-zero on the EE/VU threads. ON by default since 2026-12-12
+-    // (PS2_THREAD_FZ=0 turns it off): the PS2 EE/VU flush subnormals in hardware, the aarch64 FPU
+-    // autotests are byte-identical with it set (arithmetic/convert/sqrt verbatim, muldiv modulo a
+-    // log splice), and cutscene timing is neutral. VU compiled bodies already carry FPCR.FZ|RMode=3
+-    // per program (vu_ops.hpp, kMxcsrVu); this covers the emulation thread and VU interpreter paths,
+-    // and keeps denormal microcode traps out of untested games.
++    // Milestone 3.1: hardware flush-to-zero on the EE/VU threads. ON by default since 2026-12-12: the PS2
++    // EE/VU flush subnormals in hardware, the aarch64 FPU autotests are byte-identical with it set
++    // (arithmetic/convert/sqrt verbatim, muldiv modulo a log splice), and cutscene timing is neutral.
++    // VU compiled bodies already carry FPCR.FZ|RMode=3 per program (vu_ops.hpp, kMxcsrVu); this covers the
++    // emulation thread and VU interpreter paths, and keeps denormal microcode traps out of untested games.
++    // There is no switch for it (PS2_THREAD_FZ=0 was one): vu::v4 (ps2/vu.hpp) leaves the flushing to it.
+     if (who != Who::Render) {
+-        static const bool fz = os::env("PS2_THREAD_FZ") != "0";
+-        if (fz) {
++        {
+             unsigned long v;
+             __asm__ __volatile__("mrs %0, fpcr" : "=r"(v));
+             __asm__ __volatile__("msr fpcr, %0" : : "r"(v | (1ul << 24)));
+@@ -1620,6 +1632,7 @@ int run() {
+     gs::stats();
+     kernel::pace_report();
+     unmapped_report();
++    hardware_sites_report();
+     ipu::stats();
+     if (const std::string path = os::env("PS2_DUMP_AUDIO"); !path.empty()) iop::spu2::dump_audio(path.c_str());
+     if (std::getenv("PS2_TRACE_SPU2")) iop::spu2::dump_voices();
+diff --git a/tests/float_fast.cpp b/tests/float_fast.cpp
+new file mode 100644
+index 0000000..0fb6ab3
+--- /dev/null
++++ b/tests/float_fast.cpp
+@@ -0,0 +1,117 @@
++// The branch-free forms of the main processor's float arithmetic (ps2/fpu.hpp: add, sub, mul, madd, msub, key, from_fixed) against the rules as
++// they are written down there (fp::ee::plain and, for the two small ones, the text below): the same bits and the same flags in FCR31, for
++// random numbers, numbers close to each other, and every pair of a list of extremes. No game needed.
++//   float_fast [millions of rounds per thread]
++#include "ps2/fpu.hpp"
++
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
++#include <thread>
++#include <vector>
++
++namespace fp = ps2::fp;
++namespace ee = ps2::fp::ee;
++
++namespace {
++
++std::int32_t plain_key(std::uint32_t x) {
++    x = fp::flush(x);
++    const auto magnitude = static_cast<std::int32_t>(x & fp::kAbs);
++    return (x & fp::kSign) ? -magnitude : magnitude;
++}
++std::uint32_t plain_from_fixed(std::uint32_t v, int fraction) {
++    return fp::from_double(static_cast<double>(static_cast<std::int32_t>(v)) / static_cast<double>(1u << fraction));
++}
++
++struct Random {
++    std::uint64_t s;
++    std::uint64_t next() {
++        s ^= s << 13;
++        s ^= s >> 7;
++        return s ^= s << 17;
++    }
++};
++
++const std::uint32_t kEdge[] = {
++    0x00000000u, 0x00000001u, 0x007FFFFFu, 0x00800000u, 0x00800001u, 0x00FFFFFFu, 0x01000000u, 0x01800000u, 0x0C000000u, 0x0C7FFFFFu, 0x33800000u,
++    0x34000000u, 0x34000001u, 0x3EFFFFFFu, 0x3F000000u, 0x3F7FFFFFu, 0x3F800000u, 0x3F800001u, 0x3F800002u, 0x3F800003u, 0x3FFFFFFFu, 0x40000000u,
++    0x40490FDBu, 0x4B000000u, 0x4B7FFFFFu, 0x4B800000u, 0x4EFFFFFFu, 0x4F000000u, 0x5F000000u, 0x7E800000u, 0x7EFFFFFFu, 0x7F000000u, 0x7F7FFFFFu,
++    0x7F800000u, 0x7F800001u, 0x7FC00000u, 0x7FFFFFFEu, 0x7FFFFFFFu,
++};
++const std::uint32_t kFlags[] = {0u, 0x8000u, 0x4000u, 0xC000u, 0x18u, 0x01000001u, 0x0083C078u, 0x30000u};
++
++std::atomic<std::uint64_t> g_wrong{0}, g_done{0};
++
++void differ(const char *what, std::uint32_t f, std::uint32_t c, std::uint32_t a, std::uint32_t b, std::uint32_t x, std::uint32_t fx, std::uint32_t y, std::uint32_t fy) {
++    if (g_wrong++ < 20) std::printf("%s: fcr %08X acc %08X a %08X b %08X: rule %08X/%08X, fast %08X/%08X\n", what, f, c, a, b, x, fx, y, fy);
++}
++
++void check(std::uint32_t f, std::uint32_t c, std::uint32_t a, std::uint32_t b) {
++    std::uint32_t f0, f1, x, y;
++#define SAME(what, rule, fast)                                       \
++    f0 = f1 = f;                                                     \
++    x = rule;                                                        \
++    y = fast;                                                        \
++    if (x != y || f0 != f1) differ(what, f, c, a, b, x, f0, y, f1);
++    SAME("add", ee::plain::add(f0, a, b), ee::add(f1, a, b))
++    SAME("sub", ee::plain::sub(f0, a, b), ee::sub(f1, a, b))
++    SAME("mul", ee::plain::mul(f0, a, b), ee::mul(f1, a, b))
++    SAME("madd", ee::plain::madd(f0, c, a, b), ee::madd(f1, c, a, b))
++    SAME("msub", ee::plain::madd(f0, c, a ^ fp::kSign, b), ee::msub(f1, c, a, b))
++    SAME("key", static_cast<std::uint32_t>(plain_key(a)), static_cast<std::uint32_t>(fp::key(a)))
++    SAME("cvt.s.w", plain_from_fixed(a, 0), fp::cvt_s_w(a))
++    SAME("itof", plain_from_fixed(a, static_cast<int>(b & 15u)), fp::from_fixed(static_cast<std::int32_t>(a), static_cast<int>(b & 15u)))
++#undef SAME
++}
++
++void random_rounds(std::uint64_t seed, std::uint64_t rounds) {
++    Random r{seed};
++    for (std::uint64_t i = 0; i < rounds; ++i) {
++        const std::uint64_t x = r.next(), y = r.next(), z = r.next();
++        std::uint32_t a = static_cast<std::uint32_t>(x), b = static_cast<std::uint32_t>(x >> 32), c = static_cast<std::uint32_t>(y);
++        const std::uint32_t pick = static_cast<std::uint32_t>(y >> 32);
++        switch (pick & 7u) {
++        case 0: break;  // any bits
++        case 1: b = a ^ (static_cast<std::uint32_t>(z) & 0x80000003u); break;  // nearly the same, or its negative
++        case 2:  // exponents close to each other: the cut-off of the smaller number matters
++        case 3: b = (b & 0x807FFFFFu) | (((a >> 23) + (static_cast<std::uint32_t>(z) % 59u) - 29u) & 0xFFu) << 23; break;
++        case 4:  // the ends of the range
++            a = (a & 0x807FFFFFu) | ((z & 1u ? 0xFCu : 0u) + (static_cast<std::uint32_t>(z >> 8) & 3u)) << 23;
++            b = (b & 0x807FFFFFu) | (0x7Cu + (static_cast<std::uint32_t>(z >> 16) & 7u)) << 23;
++            break;
++        case 5: b = kEdge[(z >> 8) % std::size(kEdge)] ^ (static_cast<std::uint32_t>(z) & fp::kSign); break;
++        case 6:  // the sizes a game uses, and an accumulator close to the product
++            a = (a & 0x807FFFFFu) | (0x70u + (static_cast<std::uint32_t>(z) & 31u)) << 23;
++            b = (b & 0x807FFFFFu) | (0x70u + (static_cast<std::uint32_t>(z >> 8) & 31u)) << 23;
++            {
++                std::uint32_t none = 0;
++                c = ee::plain::mul(none, a, b) ^ (static_cast<std::uint32_t>(z >> 32) & 0x80000007u);
++            }
++            break;
++        case 7: c = kEdge[(z >> 8) % std::size(kEdge)] ^ (static_cast<std::uint32_t>(z) & fp::kSign); break;
++        }
++        check(pick & 0xF00u ? 0u : kFlags[(pick >> 12) & 7u], c, a, b);
++    }
++    g_done += rounds;
++}
++
++}  // namespace
++
++int main(int argc, char **argv) {
++    const std::uint64_t millions = argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 20;
++    std::vector<std::uint32_t> all;
++    for (const std::uint32_t e : kEdge) all.push_back(e), all.push_back(e ^ fp::kSign);
++    std::uint64_t edges = 0;
++    for (const std::uint32_t f : kFlags)
++        for (const std::uint32_t a : all)
++            for (const std::uint32_t b : all)
++                for (const std::uint32_t c : all) check(f, c, a, b), ++edges;
++    std::vector<std::thread> threads;
++    const unsigned n = std::max(1u, std::thread::hardware_concurrency());
++    for (unsigned t = 0; t < n; ++t) threads.emplace_back(random_rounds, 0x9E3779B97F4A7C15ull * (t + 1), millions * 1000000u);
++    for (std::thread &t : threads) t.join();
++    std::printf("%llu combinations of extremes and %llu random rounds of 8 operations: %llu differ\n", static_cast<unsigned long long>(edges),
++                static_cast<unsigned long long>(g_done.load()), static_cast<unsigned long long>(g_wrong.load()));
++    return g_wrong ? 1 : 0;
++}
